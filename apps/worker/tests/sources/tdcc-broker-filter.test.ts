@@ -107,6 +107,8 @@ describe("集保券商帳戶過濾", () => {
     expect(
       result.snapshot.bankBalanceSnapshots.map((balance) => balance.accountId),
     ).toEqual(["settlement:AAAA:111"]);
-    expect(result.snapshot.netWorthHistory).toEqual([]);
+    expect(result.snapshot.netWorthHistory).toEqual([
+      { date: "2026-11-30", netWorth: 100000, assetType: "stock" },
+    ]);
   });
 });

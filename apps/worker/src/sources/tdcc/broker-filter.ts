@@ -33,7 +33,7 @@ export function matchesTdccBroker(
  * - 股票／ETF 持倉與交易紀錄只保留符合的證券帳戶；
  * - 基金沒有券商帳戶資訊，設定過濾時一律排除；
  * - 被排除帳戶的交割現金（`settlement:券商代號:帳號`）一併排除；
- * - 集保提供的資產走勢是所有帳戶的合計，無法拆分，設定過濾時不寫入；
+ * - 集保提供的資產走勢是所有帳戶的合計，無法拆分，改寫入保留帳戶當日的台股市值；
  * - 集保登錄的銀行帳戶（TSP）不屬於任何證券帳戶，維持原樣。
  */
 export function filterTdccInitializationByBroker(
@@ -57,6 +57,9 @@ export function filterTdccInitializationByBroker(
   const keepAccount = (accountId: string) =>
     !excludedSettlementIds.has(accountId);
   const snapshot = initialized.snapshot;
+  const investmentPositions = snapshot.investmentPositions.filter((position) =>
+    matchesTdccBroker(tokens, position),
+  );
 
   return {
     ...initialized,
@@ -68,16 +71,39 @@ export function filterTdccInitializationByBroker(
       holdings: snapshot.holdings.filter((holding) =>
         matchesTdccBroker(tokens, holding),
       ),
-      investmentPositions: snapshot.investmentPositions.filter((position) =>
-        matchesTdccBroker(tokens, position),
-      ),
+      investmentPositions,
       bankAccounts: snapshot.bankAccounts.filter((account) =>
         keepAccount(account.sourceId),
       ),
       bankBalanceSnapshots: snapshot.bankBalanceSnapshots.filter((balance) =>
         keepAccount(balance.accountId),
       ),
-      netWorthHistory: [],
+      netWorthHistory: filteredStockHistory(investmentPositions),
     },
   };
+}
+
+/**
+ * 集保的資產走勢是所有帳戶合計，過濾時改以保留帳戶的台股市值記錄當日一點，
+ * 每次同步累積成走勢。基金已被排除，因此只寫入 `stock`。
+ */
+function filteredStockHistory(
+  positions: TdccSnapshotInitialization["snapshot"]["investmentPositions"],
+): TdccSnapshotInitialization["snapshot"]["netWorthHistory"] {
+  const valued = positions.filter(
+    (position) =>
+      position.assetType !== "fund" &&
+      position.currency === "TWD" &&
+      position.marketValue !== undefined,
+  );
+  if (valued.length === 0) return [];
+  const date = valued
+    .map((position) => position.asOfDate.slice(0, 10))
+    .sort()
+    .at(-1)!;
+  const netWorth = valued.reduce(
+    (sum, position) => sum + (position.marketValue ?? 0),
+    0,
+  );
+  return [{ date, netWorth, assetType: "stock" }];
 }
