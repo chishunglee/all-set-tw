@@ -17,6 +17,10 @@ import {
   type TdccStockAccount,
 } from "./protocol";
 import {
+  filterTdccInitializationByBroker,
+  parseTdccBrokerFilter,
+} from "./broker-filter";
+import {
   EPassbookError,
   normalizeBankTransactionDetails,
   type BankTransactionDetail,
@@ -396,10 +400,13 @@ async function initializeTdccRun(
     if (current?.status !== "initializing") return;
   }
 
-  const initialized = await initializeTdccSnapshot(
-    config,
-    persistedCursor ?? undefined,
-    env.syncSignal,
+  const initialized = filterTdccInitializationByBroker(
+    await initializeTdccSnapshot(
+      config,
+      persistedCursor ?? undefined,
+      env.syncSignal,
+    ),
+    parseTdccBrokerFilter(env.TDCC_BROKER_FILTER),
   );
   const now = new Date().toISOString();
   const cursor = JSON.stringify({
