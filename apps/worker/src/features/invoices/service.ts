@@ -9,6 +9,8 @@ import {
   type InvoiceRow,
 } from "./repository";
 import type { MonthDateRange } from "../../platform/month-range";
+import { listEnabledClassificationRules } from "../classification/repository";
+import { invoiceExcludedByRules } from "../classification/service";
 
 export class InvoiceNotFoundError extends Error {}
 
@@ -23,7 +25,7 @@ export async function getInvoicePage(
   return {
     hasMore,
     last: page.at(-1),
-    invoices: page.map(presentInvoiceSummary),
+    invoices: (await withRuleExclusion(db, page)).map(presentInvoiceSummary),
   };
 }
 
@@ -33,21 +35,24 @@ export async function getInvoicesRange(
   days?: string[],
 ) {
   const rows = await listInvoicesInRange(db, range, days);
-  return rows.map(presentInvoiceSummary);
+  return (await withRuleExclusion(db, rows)).map(presentInvoiceSummary);
 }
 
 export async function getInvoicesByIds(db: D1Database, ids: string[]) {
   if (ids.length === 0) return [];
   const rows = await listInvoicesByIds(db, ids);
-  return rows.map(presentInvoiceSummary);
+  return (await withRuleExclusion(db, rows)).map(presentInvoiceSummary);
 }
 
 export async function getInvoiceDetail(db: D1Database, invoiceId: string) {
   const invoice = await findInvoice(db, invoiceId);
   if (!invoice) throw new InvoiceNotFoundError();
-  const items = await listInvoiceItems(db, [invoiceId]);
+  const [withRule, items] = await Promise.all([
+    withRuleExclusion(db, [invoice]),
+    listInvoiceItems(db, [invoiceId]),
+  ]);
   return presentInvoice(
-    invoice,
+    withRule[0] ?? invoice,
     items.map(({ invoiceId: _invoiceId, ...item }) => item),
   );
 }
@@ -65,6 +70,21 @@ export async function setInvoiceCalculationPreference(
     ))
   )
     throw new InvoiceNotFoundError();
+}
+
+/** 手動勾選優先；未勾選時，符合「不計入收支」自訂規則的發票也排除統計。 */
+async function withRuleExclusion<
+  T extends { sellerName: string | null; excludedFromCalculation: boolean },
+>(db: D1Database, rows: T[]): Promise<T[]> {
+  if (rows.every((row) => row.excludedFromCalculation || !row.sellerName))
+    return rows;
+  const rules = await listEnabledClassificationRules(db);
+  return rows.map((row) =>
+    !row.excludedFromCalculation &&
+    invoiceExcludedByRules(row.sellerName, rules)
+      ? { ...row, excludedFromCalculation: true }
+      : row,
+  );
 }
 
 function presentInvoice<T extends Omit<InvoiceRow, "updatedAt"> | InvoiceRow>(

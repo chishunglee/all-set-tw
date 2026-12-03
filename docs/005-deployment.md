@@ -224,6 +224,7 @@ workflow 會：
 - `.github/workflows/ci.yml`：push 至 `main` 時執行 format、lint、typecheck 與測試。存在 `.github/workflows` 也讓 Workers Builds 使用 repository 目前的檔案建置，不再取得官方最新版本。
 - 集保券商帳戶過濾：在 Worker 的 **Settings → Variables and secrets** 新增 `TDCC_BROKER_FILTER`，值為券商代號（例如 `1234`）或 `券商代號:帳號`，多筆以逗號分隔。設定後集保只同步符合的證券帳戶持倉、交割現金與交易紀錄；基金不再寫入；集保資產走勢（所有帳戶合計）改為記錄保留帳戶每次同步當日的台股市值。未設定時與原版相同。實作見 `apps/worker/src/sources/tdcc/broker-filter.ts`。
 - 台新信用卡帳單查詢（`rb0708rwd/init`）逾時由 4 秒放寬為 15 秒，避免台新端回應較慢時略過帳單與剩餘應繳金額。
+- 設了「符合時不計入收支」的自訂分類規則，也會比對發票的賣方名稱；例如以家人附卡付款、配不到自己刷卡交易的發票，會依規則排除統計。實作見 `invoiceExcludedByRules`。
 
 ## 發布版本與更新紀錄
 

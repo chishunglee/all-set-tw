@@ -147,6 +147,31 @@ export function classifyTransactions(
   return result;
 }
 
+/**
+ * 設了「不計入收支」的自訂規則，也比對發票的賣方名稱。
+ * 例如用家人附卡付款的發票只進到載具、配不到自己的刷卡交易，仍可依同一條規則排除。
+ * 只看使用者規則，系統關鍵字規則不套用到發票；和銀行交易一樣取優先順序最高的符合規則。
+ */
+export function invoiceExcludedByRules(
+  sellerName: string | null | undefined,
+  rules: readonly ClassificationRuleMatchRow[],
+): boolean {
+  if (!sellerName) return false;
+  const invoice: ClassifiedTransaction = {
+    id: "",
+    description: sellerName,
+    counterparty: null,
+    sourceId: "",
+  };
+  const rule = rules.find(
+    (rule) =>
+      !rule.is_system &&
+      (!rule.target_type || rule.target_type === "bank_transaction") &&
+      matchesClassificationRule(rule, invoice),
+  );
+  return rule?.excluded_from_calculation === 1;
+}
+
 export class ClassificationCategoryExistsError extends Error {}
 export class ClassificationCategoryNotFoundError extends Error {}
 export class ClassificationRuleNotFoundError extends Error {}
