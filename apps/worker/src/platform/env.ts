@@ -28,8 +28,6 @@ export interface Env {
   LOCAL_DEV_MODE?: string | boolean;
   CTBC_API_RELAY_URL?: string;
   CTBC_API_RELAY_TOKEN?: string;
-  /** 集保只同步指定的券商帳戶，格式見 `sources/tdcc/broker-filter.ts`；未設定時同步全部。 */
-  TDCC_BROKER_FILTER?: string;
 }
 
 export type Variables = {

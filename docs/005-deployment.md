@@ -217,14 +217,6 @@ workflow 會：
 
 更新流程會保留部署 repository 目前安裝的 workflow，因此上游若修正更新流程，仍需手動替換 workflow 檔案。
 
-## 本部署的自訂修改
-
-此部署 repository 不自動同步上游；目前以上游 1.9.1 為基礎（手動合併，排除上游的 `.github` workflows），並加入下列修改：
-
-- `.github/workflows/ci.yml`：push 至 `main` 時執行 format、lint、typecheck 與測試。存在 `.github/workflows` 也讓 Workers Builds 使用 repository 目前的檔案建置，不再取得官方最新版本。
-- 集保券商帳戶過濾：在 Worker 的 **Settings → Variables and secrets** 新增 `TDCC_BROKER_FILTER`，值為券商代號（例如 `1234`）或 `券商代號:帳號`，多筆以逗號分隔。設定後集保只同步符合的證券帳戶持倉、交割現金與交易紀錄；基金不再寫入；集保資產走勢（所有帳戶合計）改為記錄保留帳戶每次同步當日的台股市值。未設定時與原版相同。實作見 `apps/worker/src/sources/tdcc/broker-filter.ts`。
-- 設了「符合時不計入收支」的自訂分類規則，也會比對發票的賣方名稱；例如以家人附卡付款、配不到自己刷卡交易的發票，會依規則排除統計。實作見 `invoiceExcludedByRules`。
-
 ## 發布版本與更新紀錄
 
 版本從 `v1.0.0` 開始。維護者依使用者可見的改動決定發版時間與版號：相容的修正遞增 patch、新功能遞增 minor、不相容變更遞增 major。
