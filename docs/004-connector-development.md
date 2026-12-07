@@ -112,6 +112,7 @@ Schema 需要涵蓋同步期間會持久化的 secret state，否則 Zod parse �
   - 第一銀行、玉山以卡片帳戶區分，不需這兩個欄位；國泰、新光的交易資料沒有卡號，未填。
 - 支出與負債為負，退款與入帳為正。
 - `raw` 只能保留遮罩或白名單資料，主要功能不得依賴 raw shape。
+- 存款帳戶因銀行明確回覆無查詢權限而只同步餘額時，設定 `BankAccount.transactionsUnavailableReason = "no_permission"`；查詢失敗或回應不完整時不得以此代替錯誤。每次同步都會覆寫，查得到明細時保持 `undefined`，讓權限恢復後自動清除。
 - 信用卡／貸款帳戶的 `autopayAccount` 回報銀行頁面揭露的自動扣繳帳戶：只能放銀行代碼、末四碼，以及能以完整帳號算出的自家存款 sourceId，不得放入完整帳號。頁面明確顯示未設定時填 `null`；該頁未取得或解析失敗時保持 `undefined`，讓既有資料保留。對應與手動覆寫規則見後端文件「信用卡與貸款扣款帳戶」。
 - 一般 connector 的資料必須經 `record-mapper.ts` 與 staged persistence；durable-run
   connector 可直接以其 run item table 作為 staging source。資料 promotion 與 cursor
@@ -136,22 +137,33 @@ Schema 需要涵蓋同步期間會持久化的 secret state，否則 Zod parse �
 
 ## 信用卡交易階段與共用配對
 
-交易沿用 `pending`（待入帳）與 `posted`（已入帳）兩個狀態，來源負責依銀行資料判定。
+交易沿用 `pending`（待入帳）與 `posted`（已入帳）兩個狀態，全信用卡來源統一語意：
+只有**尚未請款的即時授權**標記為 `pending`；**銀行已請款的未出帳明細與帳單明細**一律標記為 `posted`。
 未出帳／已出帳是銀行的帳單狀態，不新增第三個交易階段；既有帳單明細仍供補抓／更新，
 帳單摘要與餘額快照仍計算信用卡負債。
 
-玉山、台新、永豐、中信、第一銀行、華南、兆豐、台北富邦與聯邦使用 `features/sync/card-authorization-matching.ts`：
+具備即時授權清單的來源（玉山、台新、永豐、中信與聯邦）使用 `features/sync/card-authorization-matching.ts`：
 同銀行帳戶、同卡、台灣時區同消費日、同幣別及帶正負號的同金額，不比店名。
 授權按時刻與 `sourceId`、明細按 `sourceId` 穩定逐一配對，每筆只使用一次；筆數不同時只配
 可對應的筆數。缺卡片、消費日、幣別或有效非零金額不做基本配對；不以入帳日補消費日。
 既有關係及已占用的目標不重新分配，來源消失不表示取消，未配對資料持續保存及顯示。
+所有信用卡 `pending` 授權若超過 `STALE_CARD_AUTHORIZATION_MAX_DAYS`（14）天（依該帳戶已同步到的基準日計算，
+而非系統當下日期）仍未配對到入帳明細（常見於自助加油預授權、分期付款總額或取消授權），查詢期會標記
+`stalePending` 並預設不計入收支，但仍保留於活動清單供檢視或手動恢復計入。
 中信先使用可靠授權碼，明確不同的授權碼禁止基本配對；永豐精確配對後保留外幣／調整金額策略。
 預授權後才請款（網購出貨、飯店等）的明細消費日會晚於授權日。所有同日配對完成後，各來源再以
 `matchCrossDayCardAuthorizations` 配對剩下的資料：同帳戶、同卡、同幣別同額，明細消費日晚於授權日
-1 到 `CARD_AUTHORIZATION_CROSS_DAY_MAX_DAYS`（7）天，且兩邊在窗口內都只有對方一個候選；
-有多個可能、明細早於授權或授權碼明確不同時都不配對。跨日配對不補授權時刻，合併後沿用明細的消費日，
+1 到 `CARD_AUTHORIZATION_CROSS_DAY_MAX_DAYS`（7）天，或早於授權日 `CARD_AUTHORIZATION_EARLY_DETAIL_MAX_DAYS`（1）天，
+且兩邊在窗口內都只有對方一個候選。明細消費日是實際消費日，海外特店依其時區記帳、離線交易事後才送授權時，
+會早於台灣時區的授權日。有多個可能、超出窗口或授權碼明確不同時都不配對。跨日配對不補授權時刻，合併後沿用明細的消費日，
 讓之後依消費日識別的流程仍對得上；分類、計算偏好與發票照常移轉。
-國泰、彰化銀行目前只有帳單消費明細，新光只有信用卡摘要／帳單，沒有待入帳消費 feed，因此不新增配對入口。
+沒有獨立即時授權、但未出帳明細與帳單明細的來源識別可能不同的銀行（第一銀行、華南、兆豐），
+未出帳明細同樣寫為 `posted` 並於 `raw.unbilled` 標記為 `true`，透過 `features/sync/card-unbilled-write.ts`
+只針對已存在 D1 且已離開本次未出帳清單的舊未出帳列，以同日基本配對原子合併進帳單列、移轉偏好／分類／發票，
+並在帳單 `raw.unbilledSourceIds` 記住已合併的原未出帳識別，避免結帳重送復活或誤吞同日仍在未出帳的新消費；
+台北富邦未出帳與帳單天生共用 `sourceId`，改設 `mergeAcrossIds: false` 僅做同 ID 更新與防降級保護，不跨 ID 合併。
+既有 D1 中這四家殘留的舊版 `pending` 未出帳列由 migration `0081_unify_unbilled_card_posted.sql` 升級為 `posted`；兩端皆已連結發票時保留不合併。
+國泰、遠東商銀、彰化銀行目前只有帳單消費明細，新光只有信用卡摘要／帳單，沒有即時授權或未出帳消費 feed，因此不新增配對入口。
 
 `card-authorization-write.ts` 共用配對、補可靠時刻與分類／計算偏好／發票移轉，與金融資料
 promotion 放在同一 D1 batch，沿用來源的 lock 與設定版本 guard。正式交易的既有決定優先，
@@ -174,7 +186,7 @@ promotion 放在同一 D1 batch，沿用來源的 lock 與設定版本 guard。�
 - 同一 connector 的所有 scope 共用 canonical lock。
 - 手動／排程必須把 `createSyncExecution` 的 scoped env 傳給來源同步，不得改用原始 DB 寫入金融資料、session、cursor 或結果。CAPTCHA preparation 同樣使用 scoped env，並維持 3 分鐘期限。Browser 透過共用 launch／connect helper 接收取消訊號；durable HTTP client 傳遞 `syncSignal`。
 - 一般同步的 connector 在登入成功、開始取得資料時呼叫 `reportSyncProgress("fetching")`（`sources/sync-progress.ts`）；登入與儲存階段由共用執行流程回報。
-- 需要 CAPTCHA／OTP 時，runtime registry 提供 `challenge`（`prepare` 與保底的 `failureCode`），route 依此註冊 `POST /connectors/:id/captcha`。準備失敗的錯誤沿用 `classifySyncError`，錯誤未宣告代碼時回傳該來源的 `failureCode`（HTTP 502）；route 只處理輸入驗證，不新增來源錯誤判斷。
+- 需要 CAPTCHA／OTP 時，runtime registry 提供 `challenge`（`prepare` 與保底的 `failureCode`），route 依此註冊 `POST /connectors/:id/captcha`。`prepareConnectorChallenge` 透過 `withManualChallengeLock` 取得 3 分鐘鎖與 scoped env；失敗時沿用 `classifySyncError` 寫入 `sync_jobs` 的 `last_run_at` 與錯誤（原本已是 `needs_user_action` 且本次為一般暫時性失敗時，保留原狀態與非短效 OTP 的既有錯誤代碼，避免排程提前重試或隱藏人工驗證入口），錯誤未宣告代碼時回傳並記錄該來源的 `failureCode`（HTTP 502）；route 只處理輸入驗證，不新增來源錯誤判斷。
 - 手動同步一律由 route 依 runtime registry 註冊 `POST /connectors/:id/sync`，不在 `features/sync/route.ts` 為個別來源新增路由。需要驗證碼、OTP 等接續參數時，在 registry 該來源的 `syncBody` 宣告 Zod schema 與格式錯誤訊息；沒有接續參數的來源省略 `syncBody`，route 不讀取 body。
 - API 型 CAPTCHA 來源（兆豐、王道、將來銀行）的自動辨識使用 `sources/captcha-retry.ts` 的 `runAutoCaptchaAttempts`，規則與台新相同：每輪取得新驗證碼、辨識並登入，最多辨識六張、最多向銀行送出三次登入。辨識結果不符格式時拋出 `CaptchaUnreadableError`，不送出登入、不扣登入額度；只有銀行明確回覆驗證碼錯誤時扣登入額度並換新驗證碼。帳密遭拒、登入結果不明或辨識服務不可用立即停止，不重送帳密；耗盡時分別提示登入送出次數或辨識上限，並標記 `needs_user_action`。人工輸入的驗證碼只使用一次。重試只記 `auto_captcha_retry` 的來源、結果分類、累計辨識與登入次數。Browser 型來源因換圖、重開頁面與時間預算各不相同，仍維持各自的重試實作。
 - 排程不得主動寄送 OTP；需要互動時標記 `needs_user_action`。
@@ -336,9 +348,10 @@ npm run build
 #### 存款與無卡
 
 - 先在同一登入工作階段取得存款，再查信用卡。信用卡端點的 `error` 字串或 `error.message` 明確回覆無卡時，以 `hasCreditCard: false` 略過信用卡，仍回傳存款。存款只接受成功回應中的完整空清單為沒有存款。
-- **沒有交易權限（`EBF0015`）**：網銀無法查詢某些帳戶的即時餘額，例如證券交割戶，或只有查詢權限的網銀會員。
-  - 臺幣：`web1/rb0101/query` 回 `RESULT = ERROR` 與 `(EBF0015)無交易權限` 時，改用 `web1/rb0100/query` 清單中同一帳戶的 `balance`，可用餘額保持未知，不查明細，記錄 `taishin_deposit_overview_balance_used`。
+- **沒有交易權限（`EBF0015`）**：網銀無法查詢某些帳戶的即時餘額，例如證券交割戶，或網銀會員權限沒有臺幣帳戶查詢功能（網銀「查詢交易明細」頁面同樣顯示會員權限無法執行）。
+  - 臺幣：`web1/rb0101/query` 回 `RESULT = ERROR` 與 `(EBF0015)無交易權限` 時，改用 `web1/rb0100/query` 清單中同一帳戶的 `balance`，可用餘額保持未知，不查明細，記錄 `taishin_deposit_overview_balance_used`。這類帳戶的明細 `web1/rb0102/query` 實測回空清單而不是錯誤，無法與期間內沒有交易區分，因此不改成照查。
   - 外幣：即時餘額 `getRB08000100QueryRealtimeBalance` 回 EBF0015 時，改用 `getRB08000100Data` 同幣別的 `BALANCE`（活存，不含定存的 `ALL_BALANCE`），不查明細，記錄 `taishin_fx_overview_balance_used`；明細 `getRB08020100ForeignTranDetail` 回 EBF0015 時保留即時餘額，只略過該幣別明細，記錄 `taishin_fx_detail_no_permission_skipped`。`RESULT`／`ERRORMSG` 與 `error` 兩種外層格式都接受。
+  - 以上三種情況都把該帳戶的 `transactionsUnavailableReason` 設為 `no_permission`，資產頁與 MCP 據此說明只同步餘額的原因。
   - 其他錯誤仍使同步失敗。
 - 同步錯誤會遮罩 24 字元以上的 token，因此錯誤訊息以「程式代號 動作」標示端點（例如 `rb0800 QueryRealtimeBalance`），避免長端點名稱被遮成 `[redacted]`。
 
@@ -384,6 +397,7 @@ npm run build
 
 - **即時消費**：每次同步取得銀行當下的完整授權清單 `web4/rb0708rwd/queryRealTime`（官方總覽的 `qryRealTime` 只是最近消費摘要），在摘要與當期帳單初始化後查詢 `value.fmtRealTxListMap`。列 `[3]` 是新臺幣消費金額，`[5]` 須精確等於 `成功`；拒絕、取消或 `未成功` 不計入。店名顯示採 `[6]`，v2 identity 保留 `[2]`，補時間不換 ID。
 - **未出帳**：同步 `web4/rb0708rwd/qryUnposted` 的 `value.unpostedTx`，連結授權離開清單後到正式出帳之間的交易。幣別分組以 `001TWD`、`USD` 等 key 與列 `[7]` 核對；`[0]` 為消費日、`[1]` 為入帳起息日、`[2]` 為明細、`[3]` 為約定幣別金額。未出帳與帳單重疊時按 identity 的序號去重，同日同額多筆仍保留。
+- **帳單逾時**：摘要 `doXTPA` 與繳款總覽 `getCardOverviewData` 逾時 4 秒；帳單 `web4/rb0708rwd/init` 要組出整期明細，逾時 15 秒。帳單在 4 秒被中斷時，銀行端仍在處理，接著的即時消費會回「系統忙碌中」，而且本期帳單失敗會跳過歷史帳單，信用卡就沒有帳單、結帳日與目前欠款。
 - **錯誤處理**：完整空清單或明確 `(CRXTIKE004)無消費資料` 可成功。即時消費忙碌或暫時性網路錯誤最多重試三次；缺少必要清單、未知格式或未出帳幣別錯誤不可被可選帳單的降級吞掉。必要查詢途中 session 失效時，沿用一次重新登入，重抓整份存款與信用卡資料後才寫入。
 - **配對**：`authorizations.ts` 以共用配對連結歷史未配對授權與本次正式交易（同帳戶、同卡末四碼、同消費日、同幣別同額同方向）。授權摘要可能是類別或公司名，正式入帳是分店名，因此不要求店名相同。同日配對後才套用共用的跨日規則；卡片或消費日不明、跨幣別都不配對；來源消失不代表取消。不同 ID 時保留原待入帳列並由共用規則隱藏；舊版借用授權店名 ID 的已入帳紀錄，只在唯一對應時重用原 ID。
 - 存款、配對、帳戶關聯與 cursor finalize 受同一個憑證版本保護；查詢或 promotion 失敗時不更新金融資料與 cursor。
@@ -450,7 +464,7 @@ Email 驗證與部署環境的同步尚未驗證。網銀的「信任此瀏覽�
 
 ### 華南銀行
 
-- **信用卡配對**：v2 交易由 `sync.ts` 提供 sourceId 的卡號末四碼，交給共用配對銜接待入帳與已入帳；跨階段的明細序號或名稱不同不影響配對。
+- **信用卡配對**：未出帳與帳單明細皆為 `posted`（未出帳標記 `raw.unbilled: true`），v2 交易由 `sync.ts` 提供 sourceId 的卡號末四碼，透過 `card-unbilled-write.ts` 在結帳後合併進帳單列；跨階段的明細序號或名稱不同不影響合併。未出帳頁抓取或解析未確認完整時（`cardUnbilledComplete: false`）僅寫入帳單、不做跨 ID 合併，避免誤刪既有未出帳列。
 - **帳單應繳**：依序取「累積應繳金額」「本期應繳總額」「本期應繳金額」，值為「-」視為 0；明細表第一列「上期應繳總額」不可當成本期應繳。只有缺少應繳欄位時，才以明細淨消費推算（扣除繳款與退款，最低為 0）。新臺幣正數為消費（存為負數），負數為繳款或退款（存為正數）；未出帳只有退款或繳款時淨額為 0，仍寫入 0 元快照。
 - **交易識別**：sourceId 以金額絕對值組成，沒有序號時，同卡同日等額的消費與退款會撞號：消費沿用原 ID，只有撞號的退款或繳款加上 `:credit`。
 - **無卡**：未出帳回應只含明確無卡提示時，不再查歷史帳單，仍解析已取得的存款。
@@ -460,7 +474,7 @@ Email 驗證與部署環境的同步尚未驗證。網銀的「信任此瀏覽�
 
 ### 第一銀行
 
-- **信用卡交易**：由 `sync.ts` 提供帳戶的卡號末四碼，使用共用配對銜接待入帳與帳單明細。同一 feed 內相同 identity 的多筆消費以序號保留，第一筆沿用舊 ID，第二筆起加序號。
+- **信用卡交易**：未出帳與帳單明細皆為 `posted`（未出帳標記 `raw.unbilled: true`，並沿用原未出帳識別雜湊以平滑升級既有資料），由 `sync.ts` 提供帳戶的卡號末四碼，透過 `card-unbilled-write.ts` 銜接未出帳與帳單明細。同一 feed 內相同 identity 的多筆消費以序號保留，第一筆沿用舊 ID，第二筆起加序號。
 - **重複登入**：`MULTI_SESSION_LOGIN` 視為登入受阻並標記 `needs_user_action`：不把「您已成功登入」當成可用 session，不點確認、不重送帳密、不重試 OCR；既有或人工驗證的 session 也要先檢查。頁面顯示「已登入導致無法操作」等占用訊息時，先嘗試確認或接管一次，仍無法進入才標記 `needs_user_action`。排程與手動都不強制登出其他裝置。
 - **信用卡入口**：切換時保留頂層網銀 frameset，確認 `getMenuObjById` 可用；遺失時回到 `/NetBank/frame.html` 等待載入，只在子頁框開啟功能總覽。不得把頂層頁直接導到 `01.jsp` 或信用卡 bridge，以免缺少官方 SSO 初始化而被登出。入口直接觸發既有 `a[data-func]` 的 click handler；入口不存在時重新取得功能頁並最多重試一次，觸發後的導覽中斷則等待原查詢回應，不重複送出。
 - **查詢逾時**：已觸發的查詢 30 秒沒有回應時，依共用的登入後步驟重試回到信用卡功能頁再查一次。重試前清除已收到的結果；每個請求以送出當下的輪次標記，前一輪晚到的回應一律捨棄。未確認無卡時，三種預期 API 回應都要取得才算成功；入口失敗以 `card-entry-*` log 區分。
@@ -508,7 +522,7 @@ Email 驗證與部署環境的同步尚未驗證。網銀的「信任此瀏覽�
 - **虛擬裝置**：`deviceCode`、`deviceUKey`、`deviceSeed` 在首次連線前產生並以設定版本 CAS 寫入 `encrypted_config`，失敗也保留，帳密變更才依 `resetOnCredentialChangeFields` 重設。它只是裝置識別，不含 cookie 或 token，不等於 App 正式綁定，也不保證免簡訊；簡訊驗證只對當次工作階段有效。正式綁定每位客戶只能一支裝置，且會取代使用者手機上的快速登入，連接器不實作，仍送 `isDeviceBinded=false`。
 - **工作階段**：新一輪同步發現上一輪等待驗證的工作階段時，先盡力登出。登入後無論成敗都呼叫 `/fco/fco02011/logout`，登出失敗不覆蓋原結果。不自動接管其他登入。驗證碼準備、同步後的設定寫入與 promotion 都核對設定版本。
 - **存款**：清單取 `/fco/fco10001/home`；臺幣交易按帳戶查 `/fao/fao01001/query`，最多回溯三個月並處理 `tsqName` 分頁。外幣只同步帳戶與餘額。交易 sourceId 為 `megabank:deposit:tx:<hash(帳戶|日期|金額|摘要)>:<occurrence>`，不含當天會變動的 `serialNo`／`seq`；舊格式 sourceId 在寫入前由 `transaction-reconcile.ts` 對應到既有列，不新增重複。
-- **信用卡**：總覽與餘額取 `/fco/fco10007/home`，近三期帳單取 `/fao/fao01009/home`，消費取 `/fao/fao01010/home` 與 `query`。總覽 `creditCardBillInfoList` 為空時視為沒有信用卡。有卡但沒有消費時，`query` 回 `1120`，或回 `0000` 但沒有任何非空清單，都視為 0 筆；回 `0000`、缺 `detailList` 卻有其他非空清單時，視為欄位改名並失敗（記 `megabank_card_transactions_shape`）。總覽依 `ACCT_TYPE` 與 `CURR_CODE` 分組，`ACCT_MON=999912` 是未出帳，其他只取各組最新一期，不累加歷史帳單；消費的 `acctMon=999912` 表示未入帳。消費以 `raw.cardLast4` 使用共用配對，同次回應兩階段序號不同時保留原授權列並隱藏。
+- **信用卡**：總覽與餘額取 `/fco/fco10007/home`，近三期帳單取 `/fao/fao01009/home`，消費取 `/fao/fao01010/home` 與 `query`。總覽 `creditCardBillInfoList` 為空時視為沒有信用卡。有卡但沒有消費時，`query` 回 `1120`，或回 `0000` 但沒有任何非空清單，都視為 0 筆；回 `0000`、缺 `detailList` 卻有其他非空清單時，視為欄位改名並失敗（記 `megabank_card_transactions_shape`）。總覽依 `ACCT_TYPE` 與 `CURR_CODE` 分組，`ACCT_MON=999912` 是未出帳，其他只取各組最新一期，不累加歷史帳單；消費的 `acctMon=999912` 為未出帳已請款明細，與已出帳皆寫為 `posted`（未出帳標記 `raw.unbilled: true`），同次回應先以已出帳優先去重，並以 `raw.cardLast4` 透過 `card-unbilled-write.ts` 合併結帳前後識別不同的列。
 - **貸款**：剩餘本金來自 `/fco/fco10001/home` 的 `loanInfoList`，條件來自「我的貸款」`/fln/fln01001/home`，以貸款帳號對應。輸出 `loan:megabank:<hash>` 帳戶與每日剩餘本金快照；種類含住宅、購屋、房屋或房貸為 `housing`，其他為 `other`。`loanInfoList` 為空時不查。貸款是附加資料，失敗只略過貸款並記 `megabank_loans_skipped`（連線錯誤除外）。
 - **診斷**：`megabank_device_state`、`megabank_login_result`、`megabank_sms_gate` 只記錄識別來源與指紋、回應碼、旗標與處置，不輸出原始回應、裝置識別、帳密或帳務。`raw` 只保留末四碼；存款與信用卡等關鍵回應無法解析時整次失敗。
 
@@ -547,7 +561,7 @@ Email 驗證與部署環境的同步尚未驗證。網銀的「信任此瀏覽�
 | `CCCQU003`（menu `CCC0202`） | 近三期帳單，以 `doChangePeriodAction('1'..'3')` 切換並核對 hidden `form1:period`。日期為民國年；卡片列（如「…末４碼1234」，全形數字）切換卡號，無日期的摘要列略過。                                                                                                                                                                         |
 | `CCCQU004`（menu `CCC0203`） | 未出帳消費、`消費卡號後四碼` 與官方「臺幣加總金額」。                                                                                                                                                                                                                                                                                       |
 
-- **識別**：存款帳戶為 `bank:fubon:<末四碼>:<完整帳號 SHA-256 前 16 碼>:<幣別>`，銀行代碼 `012`，已加入直接存款來源；快照依台灣日期每天一筆。臺幣交易以帳戶、交易時間、帶正負號金額與交易後餘額雜湊並加序號，`交易時間` 以 `+08:00` 保存為 `authorizedAt`，`帳務日期` 為 `postedDate`。信用卡交易為 `fubon:card:tx:v1:<卡號末四碼或 account>:<消費日>:<帶正負號金額>:<序號>`，不含店名；帳單明細為 `posted`、未出帳為 `pending`，透過共用配對銜接。帳單中出現在卡片列之前的繳款列以 `account` 代替卡號，不參與配對。
+- **識別**：存款帳戶為 `bank:fubon:<末四碼>:<完整帳號 SHA-256 前 16 碼>:<幣別>`，銀行代碼 `012`，已加入直接存款來源；快照依台灣日期每天一筆。臺幣交易以帳戶、交易時間、帶正負號金額與交易後餘額雜湊並加序號，`交易時間` 以 `+08:00` 保存為 `authorizedAt`，`帳務日期` 為 `postedDate`。信用卡交易為 `fubon:card:tx:v1:<卡號末四碼或 account>:<消費日>:<帶正負號金額>:<序號>`，不含店名；帳單明細與未出帳明細皆為 `posted`（未出帳標記 `raw.unbilled: true`），同筆消費轉入帳單時沿用相同 ID，透過 `card-unbilled-write.ts`（`mergeAcrossIds: false`）避免晚到未出帳降級且不跨序號誤合併。帳單中出現在卡片列之前的繳款列以 `account` 代替卡號，不參與配對。
 - **金額方向**：銀行臺幣金額正數為消費（存為負數），負數為繳款或退款（存為正數）。
 - **負債**：快照為 `-(本期帳單剩餘應繳金額 + 未出帳臺幣加總金額)`，帳單保留原應繳總額（可為負的溢繳）。
 - **繳款狀態**（`raw.paymentState`，對應 `isPaid`）：與 `CCCQU002` 結帳日相同的帳單依繳款頁判定；較早期別以下一期的「前期應繳總額」（須等於該期應繳總額）與「繳(退)金額」推得，對不上時為未知。`paid`、`payment_processing`（狀態仍「未繳款」但已繳金額已達應繳總額，例如自動扣繳當日）、`no_payment_needed`、`credit_balance` 為已繳；`autopay_pending`（約定自動扣繳且未過截止日）、`unpaid`、`partial`、`below_minimum`、`overdue` 為未繳；缺少金額時為未知。
@@ -709,24 +723,24 @@ Email 驗證與部署環境的同步尚未驗證。網銀的「信任此瀏覽�
 - **欄位辨識**：登入頁只限定單一可見的驗證表單或憑證對話框；憑證 origin（`ca.sinotrade.com.tw`）的整頁屬於同一流程，但仍逐項以已知語意對應（生日、OTP 收取方式與地址、驗證碼、同意條款）。無法辨識的欄位、互動式 reCAPTCHA 或兩個相同用途的按鈕都不提交；送出前核對按鈕的文字、可見性與可用狀態。官方「取得驗證碼」按鈕要選好收取方式才出現，若隨後出現需要決定的欄位（例如多個收取地址），先回傳新欄位而不寄送。
 - **使用者操作**：寄送 OTP 與同意條款都必須由使用者明確操作，不在狀態恢復、錯誤重試或排程中執行。載入電子憑證與平台完成不涉及使用者決定，前端可在使用者上一個操作之後接續，狀態恢復時不接續。
 - **同意條款後**：官方會簽發並佈署憑證，再回到登入頁，不會自動繼續登入。該次請求最長連線 60 秒，等憑證視窗關閉且登入頁已保存 `TWCACertIdxRef` 後，以已儲存帳密重新登入一次。簽發後官方可能短暫查不到新憑證（`rcode=8040`），只有這個回應會依序等待 4、8、12、16、20 秒後重試，整段最多 85 秒；其他被拒絕的登入不重試。
-- **官方錯誤對話框**：官方以 `.ant-modal-confirm-error`（例如暫停服務）回應時不會再出現任何步驟，因此停止輪詢並回報 `blocked`，附上遮蔽身分證格式字串並限制長度的訊息；`connect` 開始時遇到則直接關閉 Browser。
+- **官方錯誤對話框**：官方以 `.ant-modal-confirm-error` 回應時不會再出現任何步驟，因此停止輪詢並回報 `blocked`，附上遮蔽身分證格式字串並限制長度的訊息；`connect` 開始時遇到直接關閉 Browser。若對話框訊息屬於暫停服務／系統維護（含「暫停服務」、「系統維護」、「維護中」），在 `connect`、`connect/verify` 與 `connect/complete` 皆改以 `SinotradeServiceSuspendedError` 固定訊息回報並關閉 Browser、清除 pending reference（`accept_terms` 先保留已簽發憑證，`connect/complete` 先保留第一個平台已完成的狀態），不帶官方訊息原文；`connect/complete` 切到第二平台若為非維護官方錯誤，則維持回傳 `webState` 與 pending 驗證，不丟棄第一個平台。
 - **兩個平台**：`connect/complete` 驗證目前平台後，在同一個 Browser 還原另一平台並檢查登入。官方把同一張憑證佈署到兩個平台，沒有自己憑證的平台改用另一平台的憑證還原，不另外簽發。兩邊都可查詢才回傳 `connected`；仍需登入時以已儲存帳密嘗試一次並回傳 `verification_required`。只有明確未登入時才重新提交帳密。
-- **中斷與取消**：同意條款後就把已簽發的憑證存成未驗證的平台狀態（`authenticated: false`），之後失敗、逾時或取消都不必再收一次 OTP；只有 `connect/complete` 成功才標記為已連線。`connect/cancel` 關閉並清除 pending reference，保留帳密與已完成的認證。開始、驗證、完成、取消與同步共用連線鎖；發現工作階段逾時時立即關閉 Browser。設定寫入使用 CAS，回應帶 `Cache-Control: no-store` 與 `Referrer-Policy: no-referrer`。
+- **中斷與取消**：同意條款後就把已簽發的憑證存成未驗證的平台狀態（`authenticated: false`），之後失敗、逾時或取消都不必再收一次 OTP；只有 `connect/complete` 成功才標記為已連線。`connect/cancel` 關閉並清除 pending reference，保留帳密與已完成的認證，且不改寫 `sync_jobs` 的嘗試時間。開始、驗證、完成、取消與同步共用連線鎖（`withManualChallengeLock`）；開始、驗證或完成失敗時一併更新 `sync_jobs.last_run_at` 與錯誤原因，並保留既有 `needs_user_action` 狀態；發現工作階段逾時時立即關閉 Browser。設定寫入使用 CAS，回應帶 `Cache-Control: no-store` 與 `Referrer-Policy: no-referrer`。
 - 生日與 OTP 只存在當次請求與官方頁面，不寫入設定、公開狀態、cursor、log 或 raw。
 
 #### 保存的狀態
 
-帳密、`webState` 與短效 Browser reference 位於 `encrypted_config`；帳密變更時清除 `webState` 與 pending reference。Cookie 只保存官方 origin 與父網域下已確認的應用 cookie；storage 只保存新理財網的 token、帳戶、身分欄位，以及 `TWCACertIdxRef` 引用的 TWCA 憑證項目，各 origin 分開保存，不複製整份 profile。公開設定只回傳各平台是否完成與等待期限。
+帳密、`webState` 與短效 Browser reference 位於 `encrypted_config`；帳密變更時清除 `webState` 與 pending reference。Cookie 只保存官方 origin 與父網域下已確認的應用 cookie；storage 只保存新理財網的 token、帳戶、身分欄位，以及 `TWCACertIdxRef` 引用的 TWCA 憑證項目，各 origin 分開保存，不複製整份 profile。開始連線（`connect`）一律只還原憑證與 cookie，不還原保存的 token、帳戶與身分欄位：標成已登入的 token 也可能已過期（例如同步在保存新登入前就失敗），登入頁會先把舊 token 判讀成已登入、再切回登入表單而打斷填寫。`connect/complete` 還原另一平台時，已存成 `authenticated: false` 的平台同樣不還原這些欄位。公開設定只回傳各平台是否完成與等待期限。
 
-#### 同步時自動重新登入
+#### 同步時自動登入
 
-- 官方登入約 24 小時失效。同步先在查詢前確認兩個平台（新理財網查第一個帳戶的庫存，豐存股開總覽）。只有官方明確回應未登入（401、豐存股導回登入頁、新理財網沒有 token）時，才在同一個 Browser 重新登入：移除過期 token、送出已儲存帳密一次、載入已儲存的憑證，再確認一次。
-- 確認通過後的查詢若回應未登入（登入恰好在確認後失效），同樣重新登入、再確認，然後重試該查詢。
-- 每次同步每個平台最多自動登入一次，已重新登入過仍回應未登入時照原錯誤停止，不送第二次帳密。403、5xx 與格式錯誤不重送帳密。
-- 新理財網 API 回應官方暫停服務（HTTP 405、`errorType: "AccessError"`、訊息含「暫停服務」）時，以固定訊息回報並停止，不重新登入、不更新持倉，也不改變已保存的登入狀態。
-- 官方要求生日、OTP 或條款、拒絕登入、登入頁顯示暫停服務等錯誤，或重新登入後仍未登入時，回報 `SINOTRADE_CONNECTION_REQUIRED`，並把該平台存成 `authenticated: false`（保留帳密與憑證）。之後的同步在送出帳密前就停止，直到使用者重新連線，避免每天重送被拒絕的密碼而鎖住帳戶。
+- 官方登入約 24 小時失效，排程每天約同一時間執行，保存的登入常在查詢前確認與查詢之間的幾秒到期，而查詢途中重新登入容易遇到官方頁面沒有回應。因此每次同步都先在同一個 Browser 依序登入新理財網、豐存股：還原保存的 cookie 與憑證、移除過期 token、送出已儲存帳密一次、載入已儲存的憑證，再確認登入生效（新理財網查第一個帳戶的庫存，豐存股開總覽），之後才查詢。豐存股還原時保留新理財網剛取得的父網域 cookie；保存的豐存股 cookie 仍有效時登入頁可能直接轉到總覽而不送帳密，此時沿用該登入。
+- 每次同步每個平台只送一次帳密。確認通過後的查詢若回應未登入，照原錯誤停止，不送第二次帳密，也不把平台存成未連線。403、5xx 與格式錯誤不重送帳密。
+- 新理財網 API（HTTP 405、`errorType: "AccessError"`）或登入頁錯誤對話框回應官方暫停服務／系統維護（訊息含「暫停服務」、「系統維護」或「維護中」）時，以 `SinotradeServiceSuspendedError` 固定訊息回報一般失敗並停止，不再送帳密、不更新持倉，也不把平台存成 `authenticated: false`；服務恢復後排程自行恢復。
+- 豐存股維護時所有頁面都轉到 `/Main/Maintain`。同步、開始連線與完成連線時遇到維護頁，以「豐存股系統維護中」的一般失敗回報並停止，不送豐存股帳密、不更新持倉，也不把平台存成 `authenticated: false`；維護結束後排程自行恢復。
+- 官方要求生日、OTP 或條款、拒絕登入、登入頁顯示其他官方錯誤，或登入後的確認仍回應未登入（401、豐存股導回登入頁、新理財網沒有 token）時，回報 `SINOTRADE_CONNECTION_REQUIRED`，並把該平台存成 `authenticated: false`（保留帳密與憑證）。之後的同步在送出帳密前就停止，直到使用者重新連線，避免每天重送被拒絕的密碼而鎖住帳戶。
 - 自動登入時官方頁面仍在切換或沒有回應、讀不到任何官方步驟，屬瀏覽器異常而非官方要求驗證，以一般同步失敗回報，不把平台存成 `authenticated: false`。
-- 每次自動登入記錄 `sinotrade_session_relogin`（平台、時機、停下的步驟與耗時），自動登入中斷與同步失敗分別記錄 `sinotrade_session_relogin_failed` 與 `sinotrade_sync_failed`（只記步驟、平台、階段、錯誤類別與耗時），不記帳號、頁面文字或官方訊息。
+- 每次自動登入記錄 `sinotrade_session_relogin`（平台、停下的步驟與耗時），自動登入中斷與同步失敗分別記錄 `sinotrade_session_relogin_failed` 與 `sinotrade_sync_failed`（只記步驟、平台、階段、錯誤類別與耗時），不記帳號、頁面文字或官方訊息。
 
 #### 持倉
 
@@ -745,4 +759,4 @@ Email 驗證與部署環境的同步尚未驗證。網銀的「信任此瀏覽�
 - **與集保去重**：兩個來源都啟用時，讀取時由 `isNotSupersededInvestmentTransaction` 隱藏集保那筆，不刪資料：集保買進（`113`）或賣出（`123`）與永豐成交的券商帳戶、標的、幣別、股數、方向與成交日都相同時，只列永豐。資訊不完整、其他集保代碼與永豐沒有的區間照常顯示；同日同股數的多筆一律隱藏。
 - **同步報告**：永豐那筆已列入報告時，集保那筆不計入新增，也不列入活動明細；永豐以不列入報告的方式匯入時，集保那筆照常保留。集保先同步到的成交，之後由 `removeDuplicateTdccReportActivity` 在同一個 D1 batch 扣回報告的新增筆數並刪除對應的明細。
 
-查詢途中的自動重新登入尚未完整驗證，其他分支以合成回應測試。
+自動登入的失敗分支以合成回應測試。

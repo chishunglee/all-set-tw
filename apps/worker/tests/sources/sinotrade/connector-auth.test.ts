@@ -2,13 +2,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Browser, Page } from "@cloudflare/puppeteer";
 import type { SinotradeVerificationChallenge } from "@taiwan-fin-hub/shared";
 import {
+  completeSinotradeLogin,
   fetchSinotradeSnapshot,
+  prepareSinotradeLogin,
   signInSinotradeUnattended,
+  verifySinotradeLogin,
   querySinotradeSavings,
   querySinotradeSavingsTrades,
   readSinotradeNewwebSession,
   readSinotradeSavingsOverview,
   SinotradeBrowserClosedError,
+  SinotradeNetworkError,
 } from "../../../src/sources/sinotrade/connector";
 import { PageUnresponsiveError } from "../../../src/sources/sinotrade/login-form";
 import { SinotradeServiceSuspendedError } from "../../../src/sources/sinotrade/protocol";
@@ -22,11 +26,13 @@ import {
 
 const browserMocks = vi.hoisted(() => ({
   launch: vi.fn(),
+  connect: vi.fn(),
   close: vi.fn(),
 }));
 vi.mock("../../../src/sources/browser", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../src/sources/browser")>()),
   launchBrowserWithRetry: browserMocks.launch,
+  connectBrowserWithCancellation: browserMocks.connect,
   closeBrowserSession: browserMocks.close,
 }));
 
@@ -212,6 +218,15 @@ describe("永豐證券登入恢復與豐存股 origin 邊界", () => {
     await expect(
       readSinotradeSavingsOverview(overviewPage({ responseStatus: 500 })),
     ).rejects.not.toBeInstanceOf(SinotradeAuthenticationRequiredError);
+
+    // 維護時所有頁面都轉到維護頁：屬官方暫停服務，不是未登入。
+    await expect(
+      readSinotradeSavingsOverview(
+        overviewPage({
+          afterGoto: `${SINOTRADE_ORIGINS.savings}/Main/Maintain`,
+        }),
+      ),
+    ).rejects.toBeInstanceOf(SinotradeServiceSuspendedError);
   });
 
   it("豐存股查詢拒絕錯誤 origin，並傳入固定絕對 Asset URL", async () => {
@@ -274,7 +289,7 @@ describe("永豐證券登入恢復與豐存股 origin 邊界", () => {
       ]),
     };
     /**
-     * 新理財網分頁：`evaluate` 依序回應讀取登入狀態、清除舊 token 與官方 API。沒有給豐存股
+     * 新理財網分頁：`evaluate` 依序回應清除舊 token、讀取登入狀態與官方 API。沒有給豐存股
      * 分頁時，新理財網確認完成、要開啟豐存股分頁就停止。
      */
     function newwebBrowser(evaluations: unknown[], savings?: Page) {
@@ -306,13 +321,16 @@ describe("永豐證券登入恢復與豐存股 origin 邊界", () => {
       browserMocks.launch.mockResolvedValue(fake);
       return page;
     }
-    /** 豐存股分頁：總覽確認通過，庫存查詢在這裡停止，只用來觀察之前的新理財網查詢。 */
-    function savingsPage() {
-      return Object.assign(overviewPage(), {
+    /** 豐存股分頁：登入與總覽確認通過，庫存查詢在這裡停止，只用來觀察之前的新理財網查詢。 */
+    function savingsPage(options?: Parameters<typeof overviewPage>[0]) {
+      return Object.assign(overviewPage(options), {
         browser: () => ({
           userAgent: vi.fn().mockResolvedValue("HeadlessChrome/1"),
+          on: vi.fn(),
+          pages: vi.fn().mockResolvedValue([]),
         }),
         setUserAgent: vi.fn().mockResolvedValue(undefined),
+        setViewport: vi.fn().mockResolvedValue(undefined),
         evaluateOnNewDocument: vi.fn().mockResolvedValue({ identifier: "1" }),
         removeScriptToEvaluateOnNewDocument: vi
           .fn()
@@ -320,6 +338,8 @@ describe("永豐證券登入恢復與豐存股 origin 邊界", () => {
         evaluate: vi.fn().mockRejectedValue(new Error("豐存股庫存")),
       }) as unknown as Page;
     }
+    const verified = { httpStatus: 200, payload: { success: "True" } };
+    const unauthorized = { httpStatus: 401, payload: null };
     const emptyHoldings = {
       httpStatus: 200,
       payload: { success: "True", result: { unreal_sums: { unreal_sum: [] } } },
@@ -378,58 +398,12 @@ describe("永豐證券登入恢復與豐存股 origin 邊界", () => {
       });
     });
 
-    it("官方回應未登入才重新登入，登入後再確認一次才繼續查詢", async () => {
-      const page = newwebBrowser([
-        { token: null, accounts: null },
-        undefined,
-        storedSession,
-        { httpStatus: 200, payload: { success: "True" } },
-      ]);
-      loginMocks.credentials.mockResolvedValue(challenge("ready"));
-      await expect(
-        fetchSinotradeSnapshot({ fetch: vi.fn() }, config),
-      ).rejects.toThrow("豐存股分頁");
-      expect(loginMocks.credentials).toHaveBeenCalledOnce();
-      expect(loginMocks.credentials.mock.calls[0]!.slice(1)).toEqual([
-        "newweb",
-        config,
-      ]);
-      expect(page.evaluate).toHaveBeenCalledTimes(4);
-      expect(browserMocks.launch).toHaveBeenCalledWith(expect.anything(), {
-        keep_alive: 60_000,
-      });
-      expect(browserMocks.close).toHaveBeenCalledOnce();
-    });
-
-    it("登入後官方仍回應未登入時停止，不再送第二次帳密", async () => {
-      newwebBrowser([
-        storedSession,
-        { httpStatus: 401, payload: null },
-        undefined,
-        storedSession,
-        { httpStatus: 401, payload: null },
-      ]);
-      loginMocks.credentials.mockResolvedValue(challenge("ready"));
-      await expect(
-        fetchSinotradeSnapshot({ fetch: vi.fn() }, config),
-      ).rejects.toMatchObject({
-        name: "SinotradeUnattendedLoginError",
-        platform: "newweb",
-        step: "not_authenticated",
-      });
-      expect(loginMocks.credentials).toHaveBeenCalledOnce();
-    });
-
-    it("確認通過後查詢途中才回應未登入：重新登入一次，換用新 token 重試", async () => {
+    it("每次同步先以已存帳密登入新理財網、再登入豐存股，各只送一次，確認登入後才查詢", async () => {
       const page = newwebBrowser(
         [
-          storedSession,
-          { httpStatus: 200, payload: { success: "True" } },
-          // 官方的登入在確認後幾秒失效，庫存查詢收到 401。
-          { httpStatus: 401, payload: null },
           undefined,
           { ...storedSession, token: "renewed-token" },
-          { httpStatus: 200, payload: { success: "True" } },
+          verified,
           emptyHoldings,
         ],
         savingsPage(),
@@ -438,49 +412,215 @@ describe("永豐證券登入恢復與豐存股 origin 邊界", () => {
       await expect(
         fetchSinotradeSnapshot({ fetch: vi.fn() }, config),
       ).rejects.toThrow("豐存股庫存");
-      expect(loginMocks.credentials).toHaveBeenCalledOnce();
-      expect(loginMocks.credentials.mock.calls[0]![1]).toBe("newweb");
-      expect(page.evaluate).toHaveBeenCalledTimes(7);
-      expect(page.evaluate.mock.calls[2]![1]).toMatchObject({
-        body: { token: "fixture-token" },
+      expect(loginMocks.credentials.mock.calls.map((call) => call[1])).toEqual([
+        "newweb",
+        "savings",
+      ]);
+      expect(loginMocks.credentials.mock.calls[0]![2]).toBe(config);
+      // 送出帳密前先移除保存的舊 token；確認與查詢都使用登入後的新 token。
+      expect(page.evaluate).toHaveBeenCalledTimes(4);
+      expect(page.evaluate.mock.calls[0]![1]).toBe(SINOTRADE_ORIGINS.newweb);
+      for (const call of page.evaluate.mock.calls.slice(2))
+        expect(call[1]).toMatchObject({ body: { token: "renewed-token" } });
+      expect(browserMocks.launch).toHaveBeenCalledWith(expect.anything(), {
+        keep_alive: 60_000,
       });
-      expect(page.evaluate.mock.calls[6]![1]).toMatchObject({
-        body: { token: "renewed-token" },
+      expect(browserMocks.close).toHaveBeenCalledOnce();
+    });
+
+    it("豐存股維護時以官方暫停服務回報：不送豐存股帳密，也不標成未連線", async () => {
+      newwebBrowser(
+        [undefined, storedSession, verified],
+        savingsPage({
+          afterGoto: `${SINOTRADE_ORIGINS.savings}/Main/Maintain`,
+        }),
+      );
+      loginMocks.credentials.mockResolvedValue(challenge("ready"));
+      const failure = await fetchSinotradeSnapshot(
+        { fetch: vi.fn() },
+        config,
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(SinotradeServiceSuspendedError);
+      expect(failure).not.toBeInstanceOf(SinotradeConnectionError);
+      expect((failure as Error).message).toContain("豐存股系統維護中");
+      expect(loginMocks.credentials.mock.calls.map((call) => call[1])).toEqual([
+        "newweb",
+      ]);
+    });
+
+    it("登入頁顯示官方暫停服務或系統維護對話框時，以暫停服務一般失敗回報，不標成未連線；其他官方錯誤仍標成未連線", async () => {
+      loginMocks.credentials.mockResolvedValueOnce(
+        challenge(
+          "blocked",
+          "永豐證券官方回應錯誤：配合證交所市場實況模擬測試，暫停服務。",
+        ),
+      );
+      newwebBrowser([undefined]);
+      const suspended = await fetchSinotradeSnapshot(
+        { fetch: vi.fn() },
+        config,
+      ).catch((error: unknown) => error);
+      expect(suspended).toBeInstanceOf(SinotradeServiceSuspendedError);
+      expect(suspended).not.toBeInstanceOf(SinotradeConnectionError);
+      expect(suspended).not.toBeInstanceOf(SinotradeUnattendedLoginError);
+      expect((suspended as Error).message).toBe(
+        new SinotradeServiceSuspendedError().message,
+      );
+
+      // 開始連線時遇到相同暫停服務對話框，也以暫停服務固定訊息回報並立即關閉 Browser。
+      browserMocks.close.mockReset().mockResolvedValue(true);
+      loginMocks.credentials.mockResolvedValueOnce(
+        challenge("blocked", "永豐證券官方回應錯誤：系統維護中，請稍後再試。"),
+      );
+      newwebBrowser([undefined]);
+      const prepareSuspended = await prepareSinotradeLogin(
+        { fetch: vi.fn() },
+        config,
+        "newweb",
+      ).catch((error: unknown) => error);
+      expect(prepareSuspended).toBeInstanceOf(SinotradeServiceSuspendedError);
+      expect(prepareSuspended).not.toBeInstanceOf(SinotradeConnectionError);
+      expect(browserMocks.close).toHaveBeenCalledOnce();
+
+      // 非暫停服務的官方登入錯誤（例如帳密被拒、驗章逾時）仍維持 SinotradeUnattendedLoginError。
+      loginMocks.credentials.mockResolvedValueOnce(
+        challenge("blocked", "永豐證券官方回應錯誤：密碼錯誤或驗章逾時"),
+      );
+      newwebBrowser([undefined]);
+      await expect(
+        fetchSinotradeSnapshot({ fetch: vi.fn() }, config),
+      ).rejects.toMatchObject({
+        name: "SinotradeUnattendedLoginError",
+        platform: "newweb",
+        step: "blocked",
       });
     });
 
-    it("這次同步已重新登入過的平台，查詢又回應未登入時照原錯誤停止，不送第二次帳密", async () => {
-      const unauthorized = { httpStatus: 401, payload: null };
-      const verified = { httpStatus: 200, payload: { success: "True" } };
+    it("驗證步驟與完成連線切到第二平台時：暫停服務回報暫停服務並保留第一平台，非維護官方錯誤維持 pending", async () => {
+      const pendingConfig = {
+        ...config,
+        browserSessionId: "fixture-browser",
+        browserSessionExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+        loginPlatform: "newweb" as const,
+      };
+      const pendingBrowser = (otherPage?: Page) => {
+        const currentPage = {
+          url: () => `${SINOTRADE_ORIGINS.newweb}/newweb/home`,
+          setUserAgent: vi.fn(async () => undefined),
+          setViewport: vi.fn(async () => undefined),
+          cookies: vi.fn(async () => []),
+          evaluate: vi
+            .fn()
+            .mockResolvedValueOnce(storedSession)
+            .mockResolvedValueOnce(verified)
+            .mockResolvedValueOnce({ newweb_token: "token", acnts: "[]" }),
+        } as unknown as Page;
+        const browser = {
+          sessionId: () => "fixture-browser",
+          userAgent: vi.fn(async () => "HeadlessChrome/130.0"),
+          on: vi.fn(),
+          pages: vi.fn(async () => [currentPage]),
+          newPage: vi.fn(async () => otherPage ?? currentPage),
+          disconnect: vi.fn(async () => undefined),
+        };
+        browserMocks.connect.mockResolvedValueOnce(browser);
+        return browser;
+      };
+
+      // 1. verifySinotradeLogin 遇到暫停服務對話框 → 拋出 SinotradeServiceSuspendedError。
+      pendingBrowser();
+      loginMocks.verification.mockResolvedValueOnce(
+        challenge("blocked", "永豐證券官方回應錯誤：系統維護中，請稍後再試。"),
+      );
+      await expect(
+        verifySinotradeLogin({ fetch: vi.fn() }, pendingConfig, {
+          action: "confirm_certificate",
+          values: {},
+        }),
+      ).rejects.toBeInstanceOf(SinotradeServiceSuspendedError);
+
+      // 2. completeSinotradeLogin 第二平台遇到非維護官方錯誤 → 保留第一平台 webState 與 pending，不關閉 Browser。
+      browserMocks.close.mockReset().mockResolvedValue(true);
+      pendingBrowser(
+        savingsPage({ afterGoto: `${SINOTRADE_ORIGINS.savings}/Login` }),
+      );
+      loginMocks.credentials.mockResolvedValueOnce(
+        challenge("blocked", "永豐證券官方回應錯誤：驗章逾時"),
+      );
+      const nonMaintenance = await completeSinotradeLogin(
+        { fetch: vi.fn() },
+        pendingConfig,
+      );
+      expect(nonMaintenance.webState.newweb?.authenticated).toBe(true);
+      expect(nonMaintenance.webState.savings?.authenticated).toBe(false);
+      expect(nonMaintenance.pending).toMatchObject({
+        platform: "savings",
+        challenge: {
+          step: "blocked",
+          message: "永豐證券官方回應錯誤：驗章逾時",
+        },
+      });
+      expect(nonMaintenance.suspended).toBeUndefined();
+      expect(browserMocks.close).not.toHaveBeenCalled();
+
+      // 3. completeSinotradeLogin 第二平台遇到暫停服務對話框 → 關閉 Browser，保存第一平台並還原第二平台原有的認證狀態。
+      browserMocks.close.mockReset().mockResolvedValue(true);
+      pendingBrowser(
+        savingsPage({ afterGoto: `${SINOTRADE_ORIGINS.savings}/Login` }),
+      );
+      loginMocks.credentials.mockResolvedValueOnce(
+        challenge("blocked", "永豐證券官方回應錯誤：系統維護中"),
+      );
+      const suspendedOther = await completeSinotradeLogin(
+        { fetch: vi.fn() },
+        pendingConfig,
+      );
+      expect(suspendedOther.webState.newweb?.authenticated).toBe(true);
+      expect(suspendedOther.webState.savings?.authenticated).toBe(true);
+      expect(suspendedOther.pending).toBeUndefined();
+      expect(suspendedOther.suspended).toBeInstanceOf(
+        SinotradeServiceSuspendedError,
+      );
+      expect(browserMocks.close).toHaveBeenCalledOnce();
+    });
+
+    it("登入後官方仍回應未登入時停止，不再送第二次帳密", async () => {
       for (const evaluations of [
-        // 確認時就重新登入過，之後的查詢收到 401。
-        [{ token: null, accounts: null }, undefined, storedSession, verified],
-        // 查詢途中重新登入、登入後的確認通過，重試的查詢仍收到 401。
-        [
-          storedSession,
-          verified,
-          unauthorized,
-          undefined,
-          { ...storedSession, token: "renewed-token" },
-          verified,
-        ],
+        [undefined, storedSession, unauthorized],
+        [undefined, { token: null, accounts: null }],
       ]) {
         loginMocks.credentials
           .mockReset()
           .mockResolvedValue(challenge("ready"));
-        newwebBrowser([...evaluations, unauthorized], savingsPage());
-        const failure = await fetchSinotradeSnapshot(
-          { fetch: vi.fn() },
-          config,
-        ).catch((error: unknown) => error);
-        expect(failure).toBeInstanceOf(SinotradeAuthenticationRequiredError);
-        // 不把平台標成未連線：下次同步仍會先確認、必要時重新登入。
-        expect(failure).not.toBeInstanceOf(SinotradeUnattendedLoginError);
+        newwebBrowser(evaluations);
+        await expect(
+          fetchSinotradeSnapshot({ fetch: vi.fn() }, config),
+        ).rejects.toMatchObject({
+          name: "SinotradeUnattendedLoginError",
+          platform: "newweb",
+          step: "not_authenticated",
+        });
         expect(loginMocks.credentials).toHaveBeenCalledOnce();
       }
     });
 
-    it("權限、官方暫停服務或其他查詢錯誤不重送帳密", async () => {
+    it("登入確認通過後查詢才回應未登入時照原錯誤停止，不再送帳密也不標成未連線", async () => {
+      newwebBrowser(
+        [undefined, storedSession, verified, unauthorized],
+        savingsPage(),
+      );
+      loginMocks.credentials.mockResolvedValue(challenge("ready"));
+      const failure = await fetchSinotradeSnapshot(
+        { fetch: vi.fn() },
+        config,
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(SinotradeAuthenticationRequiredError);
+      expect(failure).not.toBeInstanceOf(SinotradeUnattendedLoginError);
+      // 兩個平台各登入過一次，查詢失敗後不再送帳密。
+      expect(loginMocks.credentials).toHaveBeenCalledTimes(2);
+    });
+
+    it("登入後的確認遇到權限、官方暫停服務或其他錯誤時不重送帳密", async () => {
       const suspended = {
         success: "False",
         errorType: "AccessError",
@@ -499,15 +639,17 @@ describe("永豐證券登入恢復與豐存股 origin 邊界", () => {
       ];
       const failures: unknown[] = [];
       for (const apiResponse of cases) {
-        loginMocks.credentials.mockReset();
-        newwebBrowser([storedSession, apiResponse]);
+        loginMocks.credentials
+          .mockReset()
+          .mockResolvedValue(challenge("ready"));
+        newwebBrowser([undefined, storedSession, apiResponse]);
         const failure = await fetchSinotradeSnapshot(
           { fetch: vi.fn() },
           config,
         ).catch((error: unknown) => error);
         expect(failure).toBeInstanceOf(Error);
         expect(failure).not.toBeInstanceOf(SinotradeUnattendedLoginError);
-        expect(loginMocks.credentials).not.toHaveBeenCalled();
+        expect(loginMocks.credentials).toHaveBeenCalledOnce();
         failures.push(failure);
       }
       // 暫停服務不是登入問題，不要求重新連線；以固定訊息說明，不帶官方訊息原文。
@@ -520,7 +662,7 @@ describe("永豐證券登入恢復與豐存股 origin 邊界", () => {
       expect((failures[3] as Error).message).toContain("HTTP 405");
     });
 
-    it("查詢途中自動重登遇到瀏覽器分頁中斷或無回應時，轉成一般同步失敗並記錄步驟，不標記未連線", async () => {
+    it("同步登入遇到瀏覽器分頁中斷或無回應時，轉成一般同步失敗並記錄步驟，不標記未連線", async () => {
       const targetClosed = Object.assign(
         new Error("Protocol error (Runtime.callFunctionOn): Target closed"),
         { name: "TargetCloseError" },
@@ -561,15 +703,7 @@ describe("永豐證券登入恢復與豐存股 origin 邊界", () => {
         browserMocks.close.mockReset().mockResolvedValue(true);
         const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
         try {
-          newwebBrowser(
-            [
-              storedSession,
-              { httpStatus: 200, payload: { success: "True" } },
-              { httpStatus: 401, payload: null },
-              undefined,
-            ],
-            savingsPage(),
-          );
+          newwebBrowser([undefined]);
           const failure = await fetchSinotradeSnapshot(
             { fetch: vi.fn() },
             config,
@@ -586,7 +720,6 @@ describe("永豐證券登入恢復與豐存股 origin 邊界", () => {
             expect.objectContaining({
               event: "sinotrade_session_relogin_failed",
               platform: "newweb",
-              stage: "query",
               phase: "credentials",
               errorName,
             }),
@@ -594,14 +727,67 @@ describe("永豐證券登入恢復與豐存股 origin 邊界", () => {
           expect(events).toContainEqual(
             expect.objectContaining({
               event: "sinotrade_sync_failed",
-              step: "newweb_relogin:query",
-              relogins: ["newweb"],
+              step: "newweb_login",
               errorName,
             }),
           );
         } finally {
           warn.mockRestore();
         }
+      }
+    });
+
+    it("登入前開啟官方頁面遇到 net::ERR_CONNECTION_RESET 時重試一次；仍失敗則回報一般連線錯誤，不標成未連線", async () => {
+      vi.useFakeTimers();
+      try {
+        // 1. 第一次導覽連線重設，重試一次成功即可繼續走登入流程。
+        const recoveredPage = newwebBrowser(
+          [undefined, storedSession, verified],
+          savingsPage({
+            afterGoto: `${SINOTRADE_ORIGINS.savings}/Main/Maintain`,
+          }),
+        );
+        vi.mocked(recoveredPage.goto)
+          .mockRejectedValueOnce(
+            new Error(
+              "net::ERR_CONNECTION_RESET at https://www.sinotrade.com.tw/newweb/SinoTrade_login/",
+            ),
+          )
+          .mockResolvedValue(null);
+        loginMocks.credentials.mockResolvedValueOnce(challenge("ready"));
+        const recoveredSync = fetchSinotradeSnapshot(
+          { fetch: vi.fn() },
+          config,
+        ).catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(1_000);
+        const recoveredOutcome = await recoveredSync;
+        expect(recoveredOutcome).toBeInstanceOf(SinotradeServiceSuspendedError);
+        expect(recoveredPage.goto).toHaveBeenCalledTimes(3);
+
+        // 2. 兩次導覽都連線重設：不送帳密、轉成 SinotradeNetworkError（非未連線），不外洩原始 net::ERR。
+        loginMocks.credentials.mockReset();
+        const failedPage = newwebBrowser([undefined]);
+        vi.mocked(failedPage.goto).mockRejectedValue(
+          new Error(
+            "net::ERR_CONNECTION_RESET at https://www.sinotrade.com.tw/newweb/SinoTrade_login/",
+          ),
+        );
+        const failedSync = fetchSinotradeSnapshot(
+          { fetch: vi.fn() },
+          config,
+        ).catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(1_000);
+        const failure = await failedSync;
+        expect(failure).toBeInstanceOf(SinotradeNetworkError);
+        expect(failure).not.toBeInstanceOf(SinotradeConnectionError);
+        expect(failure).not.toBeInstanceOf(SinotradeUnattendedLoginError);
+        expect((failure as Error).message).toBe(
+          "無法連線到永豐證券官方網站，請稍後再試。",
+        );
+        expect(failedPage.goto).toHaveBeenCalledTimes(2);
+        expect(loginMocks.credentials).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
       }
     });
   });

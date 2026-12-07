@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   activityFlowTotalTwd,
+  activityStatusLabel,
   buildActivityItems,
   type ActivityInvoice,
   type ActivityTrade,
@@ -38,6 +39,63 @@ const invoice: ActivityInvoice = {
 };
 
 describe("發票手動配對", () => {
+  it("部分金額的規則須雙向唯一，尊重同額配對與手動保持分開", () => {
+    const card = {
+      ...expense("card", "2026-09-17", -800),
+      accountType: "credit",
+      description: "範例平台－商店",
+    };
+    const rule = {
+      id: "rule",
+      sellerName: invoice.sellerName!,
+      summaryPrefix: "範例平台",
+    };
+    const rules = [rule, { ...rule, id: "overlap", summaryPrefix: "範例" }];
+    const match = (
+      transactions: ActivityTransaction[],
+      invoices = [invoice],
+    ) => [
+      ...matchInvoicesToTransactions(
+        transactions,
+        invoices,
+        [],
+        rules,
+      ).invoiceToTransactionId.entries(),
+    ];
+
+    expect(match([card])).toEqual([[invoice.id, card.id]]);
+    expect(match([card, { ...card, id: "another" }])).toEqual([]);
+    expect(match([card], [invoice, { ...invoice, id: "another" }])).toEqual([]);
+    expect(
+      match([card], [invoice, { ...invoice, id: "exact", amount: 800 }]),
+    ).toEqual([["exact", card.id]]);
+    for (const other of [
+      { ...card, amount: 800 },
+      { ...card, amount: -450 },
+      { ...card, accountType: "deposit" },
+      { ...card, currency: "USD" },
+      { ...card, postedDate: "2026-09-18" },
+      { ...card, description: "商店範例平台" },
+    ])
+      expect(match([other])).toEqual([]);
+    expect(match([card], [{ ...invoice, sellerName: "其他賣方" }])).toEqual([]);
+    expect(
+      matchInvoicesToTransactions(
+        [card],
+        [invoice],
+        [
+          {
+            invoiceId: invoice.id,
+            transactionId: null,
+            decision: "separate",
+            updatedAt: "2026-09-18",
+          },
+        ],
+        rules,
+      ).invoiceToTransactionId.size,
+    ).toBe(0);
+  });
+
   it("同日支出不限金額；發票日前 14 天到後 45 天的跨日支出須同額且未配對，依日期差排序", () => {
     const candidates = invoiceTransactionCandidates(
       [
@@ -254,5 +312,77 @@ describe("證券成交與交割款合併", () => {
     expect(
       items.filter(({ source }) => source === "investment").map(({ id }) => id),
     ).toEqual(["november-13"]);
+  });
+});
+
+describe("逾期未入帳即時授權與發票配對", () => {
+  it("同日同額優先配給正常交易；分期總額逾期授權配到總額發票後不重複計入收支", () => {
+    const staleDup: ActivityTransaction = {
+      ...expense("a-stale-dup", "2026-11-05", -500),
+      accountType: "credit",
+      authorizedAt: "2026-11-05T10:00:00+08:00",
+      postedDate: null,
+      status: "pending",
+      stalePending: true,
+      excludedFromCalculation: true,
+    };
+    const normalPosted: ActivityTransaction = {
+      ...expense("z-posted", "2026-11-05", -500),
+      accountType: "credit",
+      authorizedAt: "2026-11-05",
+      status: "posted",
+    };
+    const installmentAuth: ActivityTransaction = {
+      ...expense("inst-auth", "2026-11-02", -26400),
+      accountType: "credit",
+      authorizedAt: "2026-11-02T12:00:00+08:00",
+      postedDate: null,
+      status: "pending",
+      stalePending: true,
+      excludedFromCalculation: true,
+    };
+    const installmentFirst: ActivityTransaction = {
+      ...expense("inst-1", "2026-11-02", -2200),
+      accountType: "credit",
+      authorizedAt: "2026-11-02",
+      status: "posted",
+    };
+    const transactions = [
+      staleDup,
+      normalPosted,
+      installmentAuth,
+      installmentFirst,
+    ];
+    const invoices: ActivityInvoice[] = [
+      {
+        id: "inv-500",
+        invoiceDate: "2026-11-05T10:05:00+08:00",
+        amount: 500,
+        sellerName: "一般商店",
+      },
+      {
+        id: "inv-inst",
+        invoiceDate: "2026-11-02T12:01:00+08:00",
+        amount: 26400,
+        sellerName: "分期商城",
+      },
+    ];
+    const matches = matchInvoicesToTransactions(transactions, invoices);
+    // 即使 staleDup 的 id 排在前面，500 元發票仍應優先配給正常入帳交易。
+    expect(matches.invoiceToTransactionId.get("inv-500")).toBe("z-posted");
+    // 26,400 分期總額發票配到逾期授權，避免以純發票重複計入支出。
+    expect(matches.invoiceToTransactionId.get("inv-inst")).toBe("inst-auth");
+
+    const items = buildActivityItems(
+      transactions,
+      invoices,
+      [],
+      new Map([["account-1", { id: "account-1", accountType: "credit" }]]),
+      matches,
+    );
+    expect(activityFlowTotalTwd(items, "expense", {})).toBe(500 + 2200);
+    expect(
+      activityStatusLabel(items.find((item) => item.id === "inst-auth")!),
+    ).toBe("逾期未入帳");
   });
 });

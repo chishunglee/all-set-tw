@@ -1,17 +1,9 @@
-import { createSyncExecution } from "../../features/sync/execution";
-import { prepareCardAuthorizationWrite } from "../../features/sync/card-authorization-write";
+import type { SyncEnv } from "../../features/sync/execution";
+import { prepareUnbilledCardWrite } from "../../features/sync/card-unbilled-write";
 import type { Env } from "../../platform/env";
-import { canonicalSyncLockRowId } from "../../features/sync/lock";
-import {
-  acquireSyncJobLock,
-  releaseSyncJobLock,
-  type SyncTrigger,
-} from "../../db";
-import { SYNC_SCOPE_ALL, type SyncOutcome } from "../../features/sync/types";
-import {
-  SyncAlreadyRunningError,
-  NeedsUserActionError,
-} from "../../features/sync/errors";
+import type { SyncTrigger } from "../../db";
+import type { SyncOutcome } from "../../features/sync/types";
+import { NeedsUserActionError } from "../../features/sync/errors";
 import {
   requireConnectorSettings,
   encryptConnectorConfig,
@@ -59,60 +51,37 @@ export type HncbSyncOverrides = {
   captcha?: string;
 };
 
-export async function prepareHncbCaptchaSession(env: Env) {
+export async function prepareHncbCaptchaSession(env: SyncEnv) {
   const connectorId = "hncb";
-  const runId = crypto.randomUUID();
-  const lockRowId = canonicalSyncLockRowId(connectorId);
-  const locked = await acquireSyncJobLock(env.DB, {
-    lockRowId,
-    scope: SYNC_SCOPE_ALL,
-    trigger: "manual",
-    runId,
-    leaseMs: 3 * 60 * 1000,
-  });
-  if (!locked) throw new SyncAlreadyRunningError(connectorId);
-
-  const execution = createSyncExecution(
-    env,
-    { lockRowId, runId },
-    { deadline: Date.now() + 3 * 60 * 1000 },
+  const settings = await requireConnectorSettings(env.DB, connectorId);
+  const stored = await decryptJson<Record<string, unknown>>(
+    settings.encrypted_config,
+    configEncryptionKey(env),
   );
-  try {
-    return await execution.run(async (env) => {
-      const settings = await requireConnectorSettings(env.DB, connectorId);
-      const stored = await decryptJson<Record<string, unknown>>(
-        settings.encrypted_config,
-        configEncryptionKey(env),
-      );
-      const publicStored = settings.public_config
-        ? JSON.parse(settings.public_config)
-        : {};
-      const config = parseHncbConfig({ ...stored, ...publicStored });
-      const prepared = await prepareHncbCaptcha(env.BROWSER, config);
-      await updateConnectorEncryptedConfig(
-        env.DB,
-        connectorId,
-        await encryptJson(
-          {
-            ...stored,
-            browserSessionId: prepared.browserSessionId,
-            browserSessionExpiresAt: prepared.browserSessionExpiresAt,
-            captchaDigitCount: prepared.captchaDigitCount,
-          },
-          configEncryptionKey(env),
-        ),
-      );
-      return {
-        captchaImage: prepared.captchaImage,
-        expiresAt: prepared.browserSessionExpiresAt,
-        digitCount: prepared.captchaDigitCount,
-        captchaKind: "numeric" as const,
-      };
-    });
-  } finally {
-    execution.stop();
-    await releaseSyncJobLock(env.DB, lockRowId, runId);
-  }
+  const publicStored = settings.public_config
+    ? JSON.parse(settings.public_config)
+    : {};
+  const config = parseHncbConfig({ ...stored, ...publicStored });
+  const prepared = await prepareHncbCaptcha(env.BROWSER, config);
+  await updateConnectorEncryptedConfig(
+    env.DB,
+    connectorId,
+    await encryptJson(
+      {
+        ...stored,
+        browserSessionId: prepared.browserSessionId,
+        browserSessionExpiresAt: prepared.browserSessionExpiresAt,
+        captchaDigitCount: prepared.captchaDigitCount,
+      },
+      configEncryptionKey(env),
+    ),
+  );
+  return {
+    captchaImage: prepared.captchaImage,
+    expiresAt: prepared.browserSessionExpiresAt,
+    digitCount: prepared.captchaDigitCount,
+    captchaKind: "numeric" as const,
+  };
 }
 
 export async function syncHncb(
@@ -226,13 +195,15 @@ export async function syncHncb(
     );
   }
 
-  const prepared = await prepareCardAuthorizationWrite(
+  const prepared = await prepareUnbilledCardWrite(
     env.DB,
     connectorId,
     records,
     {
       sourcePattern: "hncb:card:tx:v2:%",
       cardId: (row) => row.source_id.match(/^hncb:card:tx:v2:(\d{4}):/)?.[1],
+      // 未出帳頁抓取或解析未確認完整時，僅寫入帳單、不做跨 ID 合併，避免誤刪既有未出帳列。
+      mergeAcrossIds: result.cardUnbilledComplete === true,
     },
   );
   const newRecords = await persistStagedSyncWrite(env.DB, {

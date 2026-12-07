@@ -30,6 +30,7 @@ test.beforeEach(async ({ page }) => {
     else if (path === "/api/investment-transactions") body = [];
     else if (path === "/api/invoices") body = [];
     else if (path === "/api/activity/invoice-mappings") body = [];
+    else if (path === "/api/activity/invoice-matching-rules") body = [];
     else if (path === "/api/manual-assets") body = [];
     else if (path === "/api/exchange-rates") body = [];
     else if (path === "/api/history/net-worth/chart") body = [];
@@ -153,6 +154,22 @@ test("excludes a bank transaction from activity calculations and restores it", a
     page.getByRole("checkbox", { name: "恢復 台新卡費 的統計計算" }),
   ).toBeChecked();
   await expect(expenseSlice).toBeHidden();
+
+  // 月收支列出不計入的筆數，「查看」後清單只剩已排除的活動。
+  await page.getByRole("button", { name: "關閉活動明細" }).first().click();
+  await expect(page.getByText("另有 1 筆不計入收支")).toBeVisible();
+  await page.getByRole("button", { name: "查看", exact: true }).click();
+  await expect(
+    page.getByRole("heading", {
+      name: `${Number(month.slice(5))} 月 · 不計入`,
+    }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "查看 台新卡費 活動詳情" }).click();
+  await page
+    .getByRole("checkbox", { name: "恢復 台新卡費 的統計計算" })
+    .click();
+  await expect(expenseSlice).toBeVisible();
+  await expect(page.getByText("另有 1 筆不計入收支")).toBeHidden();
 });
 
 test("manually maps, manages, and separates a same-day invoice transaction on mobile", async ({
@@ -166,6 +183,14 @@ test("manually maps, manages, and separates a same-day invoice transaction on mo
     decision: "linked" | "separate";
     updatedAt: string;
   }> = [];
+  let summaryPrefix: string | undefined;
+  await page.route(isApiPath("/api/activity/invoice-matching-rules"), (route) =>
+    route.fulfill({
+      json: summaryPrefix
+        ? [{ id: "rule", sellerName: "合成發票商店", summaryPrefix }]
+        : [],
+    }),
+  );
 
   await page.route(
     isApiPath("/api/activity/invoice-mappings"),
@@ -173,7 +198,11 @@ test("manually maps, manages, and separates a same-day invoice transaction on mo
       const request = route.request();
       const invoiceId = new URL(request.url()).pathname.split("/").at(-1)!;
       if (request.method() === "PUT") {
-        const body = request.postDataJSON() as { transactionId: string };
+        const body = request.postDataJSON() as {
+          transactionId: string;
+          summaryPrefix?: string;
+        };
+        summaryPrefix = body.summaryPrefix;
         const preference = {
           invoiceId,
           transactionId: body.transactionId,
@@ -219,7 +248,7 @@ test("manually maps, manages, and separates a same-day invoice transaction on mo
             accountId: "card-1",
             sourceId: "transaction-source-1",
             postedDate: `${month}-06`,
-            amount: 100,
+            amount: -180,
             currency: "TWD",
             description: "測試飲料店",
             counterparty: "測試飲料店",
@@ -236,11 +265,11 @@ test("manually maps, manages, and separates a same-day invoice transaction on mo
             connectorId: "sinopac",
             accountId: "card-1",
             sourceId: "transaction-source-2",
-            postedDate: `${month}-06`,
+            postedDate: `${month}-07`,
             amount: -250,
             currency: "TWD",
-            description: "測試餐飲店",
-            counterparty: "測試餐飲店",
+            description: "測試飲料分店",
+            counterparty: "測試飲料分店",
             status: "posted",
             excludedFromCalculation: false,
             classification: {
@@ -281,7 +310,19 @@ test("manually maps, manages, and separates a same-day invoice transaction on mo
                 },
               ],
             }
-          : [invoice],
+          : summaryPrefix
+            ? [
+                invoice,
+                {
+                  ...invoice,
+                  id: "invoice-2",
+                  sourceId: "invoice-source-2",
+                  invoiceNumber: "TEST-0002",
+                  invoiceDate: `${month}-07`,
+                  amount: 40,
+                },
+              ]
+            : [invoice],
     });
   });
 
@@ -304,15 +345,27 @@ test("manually maps, manages, and separates a same-day invoice transaction on mo
   await expect(
     page.getByRole("heading", { name: "確認合併這兩筆？" }),
   ).toBeVisible();
-  await expect(page.getByText("差額 NT$20", { exact: true })).toBeVisible();
+  await expect(page.getByText("差額 NT$60", { exact: true })).toBeVisible();
+  await page
+    .getByRole("checkbox", { name: "以後自動配對相同賣方與刷卡摘要" })
+    .check();
+  const prefixInput = page.getByRole("textbox", { name: "刷卡摘要開頭" });
+  await prefixInput.fill("無關");
+  await expect(page.getByRole("button", { name: "確認配對" })).toBeDisabled();
+  await prefixInput.fill("測試飲料");
   await page.getByRole("button", { name: "確認配對" }).click();
 
-  await expect(page.getByText("已完成配對，活動只顯示一筆")).toBeVisible();
+  await expect(page.getByText("已完成配對並儲存配對規則")).toBeVisible();
+  expect(summaryPrefix).toBe("測試飲料");
+  await page.reload();
+  await expect(
+    page.getByRole("button", { name: "查看 測試飲料分店 活動詳情" }),
+  ).toContainText("已配對發票");
   const mappedActivityRow = page.getByRole("button", {
     name: "查看 測試飲料店 活動詳情",
   });
-  await expect(mappedActivityRow).toContainText("測試銀行");
-  await expect(mappedActivityRow).toContainText("信用卡 · 餐飲");
+  await expect(mappedActivityRow).toContainText("測試銀行 · 信用卡");
+  await expect(mappedActivityRow).toContainText("餐飲");
   await expect(mappedActivityRow).toContainText("已配對發票");
   await mappedActivityRow.click();
   const detail = page.getByRole("dialog", { name: "活動明細" });

@@ -62,7 +62,9 @@ const LOGIN_RESULT_POLL_MS = 500;
 const POST_LOGIN_PAGE_TIMEOUT_MS = 15_000;
 const REQUIRED_API_TIMEOUT_MS = 8_000;
 const OPTIONAL_API_TIMEOUT_MS = 4_000;
-// 帳單查詢（rb0708rwd/init）在台新端常超過 4 秒，逾時會整段略過帳單與應繳金額。
+// RB0708 init builds a whole statement with its posted details and can take
+// longer than the other optional queries. Aborting it early also leaves the
+// bank busy, so the realtime query that follows answers 系統忙碌.
 const BILL_API_TIMEOUT_MS = 15_000;
 const REALTIME_RETRY_ATTEMPTS = 3;
 const USER_AGENT =

@@ -5,6 +5,7 @@ import {
   parseSinotradeAccounts,
   parseSavingsAccountIdentities,
   describeSinotradeSession,
+  restorableSinotradeLoginState,
   restorableSinotradeState,
   selectSinotradeStorage,
 } from "../../../src/sources/sinotrade/session-protocol";
@@ -154,6 +155,50 @@ describe("證券官方網頁認證邊界", () => {
       savings,
     );
     expect(restorableSinotradeState({ newweb }, "newweb")).toBe(newweb);
+    // A login marked as expired restores only its certificate and cookies, never the old token.
+    const cookies = [
+      {
+        name: "session",
+        value: "fixture",
+        domain: ".sinotrade.com.tw",
+        path: "/",
+      },
+    ];
+    expect(
+      restorableSinotradeState(
+        {
+          newweb: {
+            ...newweb,
+            authenticated: false,
+            cookies,
+            localStorage: {
+              ...newweb.localStorage,
+              acnts: "[]",
+              userID: "fixture-user",
+            },
+          },
+        },
+        "newweb",
+      ),
+    ).toEqual({
+      authenticated: false,
+      cookies,
+      localStorage: certificate,
+      capturedAt: newweb.capturedAt,
+    });
+    // 開始連線一律送出帳密：已登入的平台同樣不還原可能已過期的 token。
+    expect(
+      restorableSinotradeLoginState(
+        {
+          newweb: {
+            ...newweb,
+            cookies,
+            localStorage: { ...newweb.localStorage, acnts: "[]" },
+          },
+        },
+        "newweb",
+      ),
+    ).toEqual({ ...newweb, cookies, localStorage: certificate });
     expect(
       restorableSinotradeState(
         { newweb: { ...newweb, localStorage: {} } },

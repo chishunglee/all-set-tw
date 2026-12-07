@@ -22,17 +22,33 @@ export type ClassifiedTransaction = {
   counterparty?: string | null;
   sourceId: string;
   amount?: number;
+  accountType?: string | null;
 };
+
+/**
+ * Whether AI classifies this transaction, and its answer is applied. AI wins
+ * over system rules, except those that exclude the money from calculation
+ * (card payments, securities settlement); user rules always stay.
+ */
+export function isAiClassifiable(
+  classification:
+    | Pick<ClassificationResult, "source" | "excludedFromCalculation">
+    | undefined,
+) {
+  return (
+    classification?.source === "fallback" ||
+    (classification?.source === "system_rule" &&
+      !classification.excludedFromCalculation)
+  );
+}
 
 export function matchesClassificationRule(
   rule: { field: string; operator: string; pattern: string },
   transaction: ClassifiedTransaction,
 ) {
-  const anyText = [
-    transaction.description,
-    transaction.counterparty,
-    transaction.sourceId,
-  ]
+  // Source IDs often embed hashes, where short keywords such as "fee" match
+  // by chance; only the source_id field matches them.
+  const anyText = [transaction.description, transaction.counterparty]
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
@@ -126,6 +142,25 @@ export function classifyTransactions(
           Number.isFinite(transaction.amount) &&
           transaction.amount > 0
         )
+      )
+        continue;
+      if (
+        rule.id === "system:bank:creditcard-payment" &&
+        (transaction.accountType === "credit" ||
+          transaction.accountType === "loan" ||
+          transaction.accountType === "time_deposit" ||
+          transaction.accountType === "stored_value" ||
+          (typeof transaction.amount === "number" &&
+            Number.isFinite(transaction.amount) &&
+            transaction.amount >= 0))
+      )
+        continue;
+      if (
+        rule.id === "system:bank:card-payment-received" &&
+        ((transaction.accountType && transaction.accountType !== "credit") ||
+          (typeof transaction.amount === "number" &&
+            Number.isFinite(transaction.amount) &&
+            transaction.amount <= 0))
       )
         continue;
       if (!matchesClassificationRule(rule, transaction)) continue;

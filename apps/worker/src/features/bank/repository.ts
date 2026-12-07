@@ -9,6 +9,7 @@ import {
 } from "../../db";
 import { and, asc, desc, eq, isNull, lt, ne, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/sqlite-core";
+import type { BankAccountTransactionsUnavailableReason } from "@taiwan-fin-hub/shared";
 import type { TransactionPageCursor } from "../investments/repository";
 import type { MonthDateRange } from "../../platform/month-range";
 
@@ -163,6 +164,10 @@ export async function listBankAccounts(db: D1Database) {
       maturityDate: account.maturityDate,
       bankCode: account.bankCode,
       accountLast4: account.accountLast4,
+      transactionsUnavailableReason:
+        sql<BankAccountTransactionsUnavailableReason | null>`${account.transactionsUnavailableReason}`.as(
+          "transactionsUnavailableReason",
+        ),
       balance: balance.balance,
       availableBalance: balance.availableBalance,
       paymentDueDate: balance.paymentDueDate,
@@ -259,46 +264,20 @@ export async function listBankTransactionsByIds(db: D1Database, ids: string[]) {
 
 export async function listBankTransactionsForTransferMatching(
   db: D1Database,
-  transactions: Array<Pick<BankTransactionPageRow, "amount" | "currency">>,
-  days: string[] = [],
+  days: string[],
 ) {
-  const amounts = [
-    ...new Set(
-      transactions
-        .filter(
-          (transaction) =>
-            Number.isFinite(transaction.amount) && transaction.amount !== 0,
-        )
-        .map((transaction) => Math.abs(transaction.amount)),
-    ),
-  ];
-  const currencies = [
-    ...new Set(
-      transactions
-        .map((transaction) => transaction.currency.trim().toUpperCase())
-        .filter(Boolean),
-    ),
-  ];
-  if (amounts.length === 0 || currencies.length === 0) return [];
-
   const matchDays = [...new Set(days.filter(Boolean))];
+  if (matchDays.length === 0) return [];
+
   return bankTransactionQuery(db)
     .where(
       and(
         visibleBankTransactionFilter,
         eq(txn.status, "posted"),
         ne(txn.amount, 0),
-        sql`ABS(txn.amount) IN (
-          SELECT CAST(value AS INTEGER) FROM json_each(${JSON.stringify(amounts)})
+        sql`(${bankTransactionDay}) IN (
+          SELECT value FROM json_each(${JSON.stringify(matchDays)})
         )`,
-        sql`UPPER(TRIM(txn.currency)) IN (
-          SELECT UPPER(TRIM(value)) FROM json_each(${JSON.stringify(currencies)})
-        )`,
-        matchDays.length > 0
-          ? sql`(${bankTransactionDay}) IN (
-              SELECT value FROM json_each(${JSON.stringify(matchDays)})
-            )`
-          : undefined,
       ),
     )
     .all();
@@ -319,6 +298,65 @@ export async function listBankTransactionsForRefundMatching(
         sql`${txn.accountId} IN (SELECT value FROM json_each(${JSON.stringify(accountIds)}))`,
         sql`(${bankTransactionDay}) >= ${range.from}`,
         sql`(${bankTransactionDay}) <= ${range.to}`,
+      ),
+    )
+    .all();
+}
+
+/** 取得指定帳戶最新一筆已入帳交易的交易日（YYYY-MM-DD），作為即時授權逾期的同步基準。 */
+export async function listLatestPostedDaysByAccountIds(
+  db: D1Database,
+  accountIds: string[],
+) {
+  const ids = [...new Set(accountIds.filter(Boolean))];
+  if (ids.length === 0) return new Map<string, string>();
+  const rows = await createDrizzle(db)
+    .select({
+      accountId: txn.accountId,
+      latestDay: sql<string | null>`MAX(${bankTransactionDay})`.as("latestDay"),
+    })
+    .from(txn)
+    .where(
+      and(
+        eq(txn.status, "posted"),
+        sql`${txn.accountId} IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`,
+      ),
+    )
+    .groupBy(txn.accountId)
+    .all();
+  const latestByAccount = new Map<string, string>();
+  for (const row of rows) {
+    if (row.latestDay) latestByAccount.set(row.accountId, row.latestDay);
+  }
+  return latestByAccount;
+}
+
+/** 取得指定卡片的有效繳款窗口，含可能與入帳重疊的相鄰帳期。 */
+export async function listCreditCardBillsForMatching(
+  db: D1Database,
+  cardIds: string[],
+) {
+  if (cardIds.length === 0) return [];
+  const due = sql`date(substr(${bill.paymentDueDate}, 1, 10))`;
+  const closing = sql`date(substr(${bill.statementClosingDate}, 1, 10))`;
+  const from = sql<string>`CASE WHEN ${due} IS NULL OR ${closing} <= ${due}
+    THEN ${closing} ELSE date(${due}, '-25 days') END`;
+  const to = sql<string>`coalesce(date(${due}, '+7 days'), date(${closing}, '+35 days'))`;
+  return createDrizzle(db)
+    .select({
+      accountId: bill.accountId,
+      currency: bill.currency,
+      statementAmount: bill.statementAmount,
+      paidAmount: bill.paidAmount,
+      from: from.as("payment_from"),
+      to: to.as("payment_to"),
+    })
+    .from(bill)
+    .where(
+      and(
+        sql`${bill.accountId} IN (SELECT value FROM json_each(${JSON.stringify(cardIds)}))`,
+        sql`(${bill.statementAmount} > 0 OR ${bill.paidAmount} > 0)`,
+        sql`${from} <= ${to}`,
       ),
     )
     .all();

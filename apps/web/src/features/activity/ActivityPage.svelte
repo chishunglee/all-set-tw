@@ -1,5 +1,9 @@
 <script lang="ts">
-  import { buildActivityItems } from "@taiwan-fin-hub/shared";
+  import {
+    buildActivityItems,
+    invoiceRuleSummary,
+    STALE_CARD_AUTHORIZATION_MAX_DAYS,
+  } from "@taiwan-fin-hub/shared";
   import { onMount, tick } from "svelte";
   import {
     createMutation,
@@ -52,6 +56,7 @@
   import { investmentTransactionsRangeQuery } from "@/data/investments/queries";
   import {
     invoiceDetailQuery,
+    invoiceMatchingRulesQuery,
     invoiceTransactionMappingsQuery,
     invoicesRangeQuery,
   } from "@/data/invoices/queries";
@@ -121,6 +126,7 @@
   const invoiceMappings = createQuery(() =>
     invoiceTransactionMappingsQuery(() => api, activityRange),
   );
+  const invoiceRules = createQuery(() => invoiceMatchingRulesQuery(() => api));
   const trades = createQuery(() =>
     investmentTransactionsRangeQuery(() => api, activityRange),
   );
@@ -130,6 +136,7 @@
   );
   const qc = useQueryClient();
   let flow = $state<ActivityFlowFilter>("all");
+  let excludedOnly = $state(false);
   let source = $state<ActivitySourceFilter>("all");
   let search = $state("");
   let monthlySearch = $state("");
@@ -223,6 +230,7 @@
     flow: ActivityFlowFilter;
     source: ActivitySourceFilter;
     category: ActivityCategoryFilter | null;
+    excludedOnly: boolean;
     scroll: number;
     rootScroll: number;
   } | null = null;
@@ -231,12 +239,14 @@
       flow,
       source,
       category: selectedCategory,
+      excludedOnly,
       scroll: window.scrollY,
       rootScroll: document.getElementById("root")?.scrollTop ?? 0,
     };
     flow = "all";
     source = "all";
     selectedCategory = null;
+    excludedOnly = false;
     categorySheet.key = null;
     searchTime = "all";
     searchFrom = "";
@@ -253,6 +263,7 @@
       flow = saved.flow;
       source = saved.source;
       selectedCategory = saved.category;
+      excludedOnly = saved.excludedOnly;
       void tick().then(() => {
         window.scrollTo({ top: saved.scroll, behavior: "instant" });
         document
@@ -362,6 +373,7 @@
     invoice: InvoiceSummaryRow;
     step: "candidates" | "confirm" | "actions";
     transactionId?: string;
+    summaryPrefix?: string;
   } | null>(null);
   let mappingNotice = $state("");
   let detailKey = $state<string | null>(null);
@@ -394,7 +406,10 @@
       searching
         ? [
             { label: "搜尋結果", isError: searchResults.isError },
-            { label: "發票配對", isError: invoiceMappings.isError },
+            {
+              label: "發票配對",
+              isError: invoiceMappings.isError || invoiceRules.isError,
+            },
           ]
         : [
             {
@@ -407,7 +422,10 @@
             },
             {
               label: "發票配對",
-              isError: invoiceMappings.isError || linkedTransactions.isError,
+              isError:
+                invoiceMappings.isError ||
+                invoiceRules.isError ||
+                linkedTransactions.isError,
             },
             {
               label: "投資活動",
@@ -422,6 +440,7 @@
       bank.isFetching ||
       invoices.isFetching ||
       invoiceMappings.isFetching ||
+      invoiceRules.isFetching ||
       linkedTransactions.isFetching ||
       trades.isFetching,
   );
@@ -463,6 +482,7 @@
       matchingBankTransactions,
       invoiceData ?? [],
       invoiceMappings.data ?? [],
+      invoiceRules.data ?? [],
     ),
   );
   const rawItems = $derived(
@@ -515,6 +535,10 @@
         .map((item) => item.currency),
     ),
   ]);
+  const excludedMonthlyCount = $derived(
+    monthlyCalculatedItems.filter((item) => item.excludedFromCalculation)
+      .length,
+  );
   const incomeSlices = $derived(
     buildActivityCategorySlices(monthlyCalculatedItems, "income", rateValues),
   );
@@ -558,6 +582,7 @@
       source,
       search: searching ? submittedSearch : monthlySearch,
       category: selectedCategory,
+      excludedOnly,
     }),
   );
   const fillingSearchBatch = $derived(
@@ -768,16 +793,29 @@
     },
   }));
   const mappingMutation = createMutation(() => ({
-    mutationFn: (payload: { invoiceId: string; transactionId: string }) =>
+    mutationFn: (payload: {
+      invoiceId: string;
+      transactionId: string;
+      summaryPrefix?: string;
+    }) =>
       api.put<InvoiceTransactionPreference>(
         `/api/activity/invoice-mappings/${encodeURIComponent(payload.invoiceId)}`,
-        { transactionId: payload.transactionId },
+        {
+          transactionId: payload.transactionId,
+          summaryPrefix: payload.summaryPrefix,
+        },
       ),
-    onSuccess: (preference) => {
+    onSuccess: (preference, payload) => {
       updateMappingPreference(preference);
+      if (payload.summaryPrefix)
+        qc.invalidateQueries({ queryKey: queryKeys.invoiceMatchingRules });
       mappingDialog = null;
       closeDetail();
-      showMappingNotice("已完成配對，活動只顯示一筆");
+      showMappingNotice(
+        payload.summaryPrefix
+          ? "已完成配對並儲存配對規則"
+          : "已完成配對，活動只顯示一筆",
+      );
     },
   }));
   const separationMutation = createMutation(() => ({
@@ -818,7 +856,15 @@
   }
   function chooseFlow(nextFlow: ActivityFlowFilter, clearCategory = true) {
     flow = nextFlow;
+    excludedOnly = false;
     if (clearCategory) selectedCategory = null;
+  }
+  function showExcludedActivities() {
+    chooseFlow("all");
+    excludedOnly = true;
+    void tick().then(() =>
+      activityListEl?.scrollIntoView({ behavior: "smooth", block: "start" }),
+    );
   }
   function chooseChartFlow(nextFlow: Exclude<ActivityFlowFilter, "all">) {
     chooseFlow(flow === nextFlow && !selectedCategory ? "all" : nextFlow);
@@ -826,12 +872,14 @@
   function chooseMonth(month: string) {
     selectedMonth = month;
     selectedCategory = null;
+    excludedOnly = false;
   }
   function retryActivityData() {
     if (searching && searchResults.isError) void searchResults.refetch();
     if (bank.isError) void bank.refetch();
     if (invoices.isError) void invoices.refetch();
     if (invoiceMappings.isError) void invoiceMappings.refetch();
+    if (invoiceRules.isError) void invoiceRules.refetch();
     if (linkedTransactions.isError) void linkedTransactions.refetch();
     if (trades.isError) void trades.refetch();
   }
@@ -865,6 +913,16 @@
       (transaction) => transaction.id === item.transactionId,
     );
   }
+  function openExclusionRule(item: ActivityItem) {
+    if (!item.transactionId) return;
+    pendingCalculation = {
+      item,
+      categoryId: item.categoryId ?? "other",
+      applyRule: true,
+      pattern: item.classificationPattern ?? item.title,
+      operator: "contains",
+    };
+  }
   function toggleCalculation(item: ActivityItem) {
     if (item.source === "invoice" && item.invoiceId) {
       // 純發票沒有分類與規則可調整，直接切換是否計入。
@@ -875,7 +933,7 @@
       return;
     }
     if (!item.transactionId) return;
-    if (!item.excludedFromCalculation) {
+    if (!item.excludedFromCalculation && !item.stalePending) {
       pendingCalculation = {
         item,
         categoryId: item.categoryId ?? "other",
@@ -887,7 +945,7 @@
     }
     calculationMutation.mutate({
       transactionId: item.transactionId,
-      excludedFromCalculation: false,
+      excludedFromCalculation: !item.excludedFromCalculation,
     });
   }
   function handleCalculationChange(item: ActivityItem, event: Event) {
@@ -945,6 +1003,7 @@
   function chooseMappingTransaction(transactionId: string) {
     if (!mappingDialog) return;
     mappingDialog.transactionId = transactionId;
+    mappingDialog.summaryPrefix = undefined;
   }
   function selectedMappingTransaction(): BankTransactionRow | undefined {
     if (!mappingDialog?.transactionId) return undefined;
@@ -1014,7 +1073,7 @@
   </div>
 {/snippet}
 
-{#if !searching && (bank.isPending || invoices.isPending || invoiceMappings.isPending || linkedTransactions.isLoading || trades.isPending)}
+{#if !searching && (bank.isPending || invoices.isPending || invoiceMappings.isPending || invoiceRules.isPending || linkedTransactions.isLoading || trades.isPending)}
   <EmptyState title="載入活動中" body="正在整理銀行、投資與發票資料。" />
 {:else}
   <div class="grid min-w-0 max-w-full gap-6 overflow-x-clip pt-3 md:pt-2">
@@ -1158,6 +1217,18 @@
             </p>
           </div>
         </div>
+        {#if !activitySummaryIncomplete && excludedMonthlyCount > 0}<div
+            class="mt-4 flex min-w-0 items-center justify-between gap-3 border-t border-ink/8 pt-3"
+          >
+            <p class="min-w-0 text-caption text-subtle">
+              另有 {excludedMonthlyCount} 筆不計入收支（如互轉、繳卡費、證券交割）
+            </p>
+            <button
+              class="min-h-8 shrink-0 px-2 text-caption font-semibold text-steel"
+              aria-pressed={excludedOnly}
+              onclick={showExcludedActivities}>查看</button
+            >
+          </div>{/if}
       </section>
 
       <section class="min-w-0 border-t border-ink/10 pt-5">
@@ -1272,13 +1343,15 @@
             <h2 class="truncate text-base font-semibold">
               {searching
                 ? `已載入 ${filtered.length} 筆`
-                : selectedCategory
-                  ? `${selectedMonthLabel} · ${selectedCategory.flow === "income" ? "收入" : "支出"} · ${selectedCategory.category}`
-                  : flow === "income"
-                    ? `${selectedMonthLabel} · 收入`
-                    : flow === "expense"
-                      ? `${selectedMonthLabel} · 支出`
-                      : "所有活動"}
+                : excludedOnly
+                  ? `${selectedMonthLabel} · 不計入`
+                  : selectedCategory
+                    ? `${selectedMonthLabel} · ${selectedCategory.flow === "income" ? "收入" : "支出"} · ${selectedCategory.category}`
+                    : flow === "income"
+                      ? `${selectedMonthLabel} · 收入`
+                      : flow === "expense"
+                        ? `${selectedMonthLabel} · 支出`
+                        : "所有活動"}
             </h2>
             <p class="text-caption text-subtle">
               {searching
@@ -1298,6 +1371,14 @@
             ><button
               class="min-h-8 px-2 text-caption font-semibold text-steel"
               onclick={clearCategoryFilter}>清除分類</button
+            >
+          </div>{/if}
+        {#if excludedOnly}<div
+            class="flex items-center justify-between border-y border-ink/8 py-2 text-sm"
+          >
+            <span>只顯示不計入收支的活動</span><button
+              class="min-h-8 px-2 text-caption font-semibold text-steel"
+              onclick={() => (excludedOnly = false)}>清除</button
             >
           </div>{/if}
         {#if !searching}
@@ -1407,6 +1488,7 @@
                           {#if item.category}<CategoryBadge
                               label={item.category}
                               categoryId={item.categoryId}
+                              ai={item.classificationSource === "ai"}
                               class="py-0 pr-2 font-medium"
                             />{/if}
                         </div>{/if}
@@ -1541,7 +1623,7 @@
                         {#if item.transactionId && item.invoiceId && itemMappingDifference(item) > 0}<Badge
                             variant="secondary"
                             class="mt-1 bg-amber-50 text-amber-800"
-                            >點數折抵 {formatCurrency(
+                            >差額 {formatCurrency(
                               itemMappingDifference(item),
                             )}</Badge
                           >{/if}</td
@@ -1558,6 +1640,7 @@
                         ><CategoryBadge
                           label={item.category}
                           categoryId={item.categoryId}
+                          ai={item.classificationSource === "ai"}
                         /></td
                       ><td class="py-3.5 pl-4"
                         ><div class="flex items-center justify-end gap-2">
@@ -1689,8 +1772,13 @@
               <CategoryBadge
                 label={detailItem.category}
                 categoryId={detailItem.categoryId}
+                ai={detailItem.classificationSource === "ai"}
                 class="mt-3"
               />
+              {#if detailItem.stalePending}<Badge
+                  variant="secondary"
+                  class="ml-2 mt-3">逾期未入帳</Badge
+                >{/if}
               {#if detailItem.excludedFromCalculation}<Badge
                   variant="secondary"
                   class="ml-2 mt-3">已排除計算</Badge
@@ -1698,7 +1786,7 @@
               {#if transaction && invoice && itemMappingDifference(detailItem) > 0}<Badge
                   variant="secondary"
                   class="ml-2 mt-3 bg-amber-50 text-amber-800"
-                  >點數折抵 {formatCurrency(
+                  >差額 {formatCurrency(
                     itemMappingDifference(detailItem),
                   )}</Badge
                 >{/if}
@@ -1870,6 +1958,7 @@
                     >{:else}<CategoryBadge
                       label={detailItem.category}
                       categoryId={detailItem.categoryId}
+                      ai={detailItem.classificationSource === "ai"}
                     />{/if}
                 </div>
 
@@ -1881,7 +1970,9 @@
                       <span class="mt-1 block text-caption text-subtle"
                         >{detailItem.source === "invoice"
                           ? "現金消費已在提款時計入，可排除以免重複"
-                          : "保留活動，但不計入收支"}</span
+                          : detailItem.stalePending
+                            ? `授權超過 ${STALE_CARD_AUTHORIZATION_MAX_DAYS} 天仍未入帳，可能已以不同金額入帳（如加油預授權、分期）或取消，已自動不計入收支`
+                            : "保留活動，但不計入收支"}</span
                       >
                     </span>
                     <Checkbox
@@ -1898,6 +1989,24 @@
                         handleCalculationChange(detailItem, event)}
                     />
                   </label>{/if}
+
+                {#if detailItem.transactionId && detailItem.excludedFromCalculation && !detailItem.stalePending && detailItem.classificationSource !== "user_rule" && detailItem.classificationSource !== "system_rule" && detailItem.classificationSource !== "auto_transfer" && detailItem.classificationSource !== "auto_offset"}<div
+                    class="flex items-center justify-between gap-4 py-4"
+                  >
+                    <div class="min-w-0">
+                      <p class="font-semibold">自動排除相同摘要</p>
+                      <p class="mt-1 text-caption text-subtle">
+                        為「{detailItem.classificationPattern ??
+                          detailItem.title}」建立規則，之後符合的活動自動不計入
+                      </p>
+                    </div>
+                    <Button
+                      class="h-11 shrink-0 whitespace-nowrap"
+                      variant="outline"
+                      onclick={() => openExclusionRule(detailItem)}
+                      >建立規則</Button
+                    >
+                  </div>{/if}
 
                 {#if invoice}<div
                     class="flex items-center justify-between gap-4 py-4"
@@ -2034,7 +2143,7 @@
                 {#if mappingDifference(mappingDialog.invoice, transaction) > 0}<Badge
                     variant="secondary"
                     class="mt-3 bg-amber-50 text-amber-800"
-                    >點數折抵 {formatCurrency(
+                    >差額 {formatCurrency(
                       mappingDifference(mappingDialog.invoice, transaction),
                     )}</Badge
                   >{/if}
@@ -2133,6 +2242,11 @@
                 mappingDialog.invoice,
                 transaction,
               )}
+              {@const summary = invoiceRuleSummary(
+                mappingDialog.invoice,
+                transaction,
+              )}
+              {@const prefix = mappingDialog.summaryPrefix?.trim()}
               <div class="mt-5 grid gap-3">
                 <div class="rounded-xl bg-coral/10 p-4">
                   <p class="text-caption font-semibold text-coral">發票</p>
@@ -2166,7 +2280,10 @@
                       差額 {formatCurrency(difference)}
                     </p>
                     <p class="mt-1 text-caption text-subtle">
-                      可能來自 LINE Pay 點數或其他折抵
+                      {mappingDialog.invoice.amount >
+                      Math.abs(transaction.amount)
+                        ? "可能來自 LINE Pay 點數或其他折抵"
+                        : "發票可能只含部分金額，其餘另有發票或未開立"}
                     </p>
                   </div>{/if}
                 <p class="text-caption text-subtle">
@@ -2174,6 +2291,49 @@
                     Math.abs(transaction.amount),
                   )}，發票資料保留在合併紀錄中。
                 </p>
+                {#if summary}
+                  <div class="grid gap-2 rounded-xl border border-ink/10 p-4">
+                    <label
+                      class="flex items-center gap-2 text-sm font-semibold"
+                    >
+                      <Checkbox
+                        checked={prefix !== undefined}
+                        onchange={(event: Event) => {
+                          mappingDialog!.summaryPrefix = (
+                            event.currentTarget as HTMLInputElement
+                          ).checked
+                            ? (
+                                (summary.match(/^.+?－/u) ??
+                                  summary.match(/^.+?-/u))?.[0] ?? summary
+                              ).slice(0, 200)
+                            : undefined;
+                        }}
+                      />
+                      以後自動配對相同賣方與刷卡摘要
+                    </label>
+                    {#if prefix !== undefined}
+                      <p class="text-caption text-subtle">
+                        發票賣方須為「{mappingDialog.invoice
+                          .sellerName}」。同日刷卡實付較多且雙方都只有一個候選時才會配對，也適用於既有紀錄。
+                      </p>
+                      <label class="grid gap-1 text-sm"
+                        >刷卡摘要開頭
+                        <Input
+                          bind:value={mappingDialog.summaryPrefix}
+                          maxlength={200}
+                        />
+                      </label>
+                      <p class="break-words text-caption text-subtle">
+                        本次摘要為「{summary}」，可移除每筆會變動的店名或訂單編號。
+                      </p>
+                      {#if !prefix || !summary.startsWith(prefix)}
+                        <p class="text-caption text-coral">
+                          請輸入本次刷卡摘要的開頭文字。
+                        </p>
+                      {/if}
+                    {/if}
+                  </div>
+                {/if}
               </div>
               <div class="mt-5 grid grid-cols-[7rem_1fr] gap-3">
                 <Button
@@ -2183,11 +2343,14 @@
                   >返回</Button
                 ><Button
                   class="h-12"
-                  disabled={mappingMutation.isPending}
+                  disabled={mappingMutation.isPending ||
+                    (prefix !== undefined &&
+                      (!prefix || !summary.startsWith(prefix)))}
                   onclick={() =>
                     mappingMutation.mutate({
                       invoiceId: mappingDialog!.invoice.id,
                       transactionId: transaction.id,
+                      summaryPrefix: prefix,
                     })}
                   >{mappingMutation.isPending ? "配對中…" : "確認配對"}</Button
                 >

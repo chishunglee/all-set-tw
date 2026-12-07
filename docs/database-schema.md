@@ -8,19 +8,19 @@
 
 ## 目錄
 
-- Tables：35
+- Tables：36
 - Explicit indexes：48
 - Other objects：0
-- Migrations：73
+- Migrations：80
 
 ## Tables
 
 | Table | 用途 | Columns | Foreign keys | Indexes |
 | --- | --- | ---: | ---: | ---: |
 | [`ai_classification_settings`](#ai_classification_settings) | AI 自動分類的單列設定、掃描進度與每日呼叫用量。 | 18 | 0 | 0 |
-| [`ai_classifications`](#ai_classifications) | AI 對單筆銀行交易的分類判斷結果。 | 7 | 1 | 1 |
+| [`ai_classifications`](#ai_classifications) | AI 對單筆銀行交易的分類判斷結果。 | 8 | 1 | 1 |
 | [`bank_account_payment_accounts`](#bank_account_payment_accounts) | 使用者手動指定的信用卡或貸款扣款帳戶，優先於銀行提供的自動扣繳帳戶。 | 4 | 0 | 0 |
-| [`bank_accounts`](#bank_accounts) | 各銀行與信用卡連接器同步回來的帳戶主檔；同一個實體帳戶可能同時存在多個來源記錄。 | 23 | 1 | 1 |
+| [`bank_accounts`](#bank_accounts) | 各銀行與信用卡連接器同步回來的帳戶主檔；同一個實體帳戶可能同時存在多個來源記錄。 | 24 | 1 | 1 |
 | [`bank_balance_snapshots`](#bank_balance_snapshots) | 帳戶在特定時間點的餘額快照，供資產總值與歷史圖表計算。 | 19 | 1 | 2 |
 | [`bank_transaction_preferences`](#bank_transaction_preferences) | 使用者對銀行交易的個別偏好：是否排除計算，以及交易備註。 | 5 | 1 | 1 |
 | [`bank_transactions`](#bank_transactions) | 銀行帳戶、信用卡與其他存款型連接器同步回來的交易明細。 | 19 | 3 | 7 |
@@ -35,6 +35,7 @@
 | [`investment_positions`](#investment_positions) | 投資帳戶在特定日期的持倉、成本、損益與資產市值快照。 | 19 | 0 | 5 |
 | [`investment_transactions`](#investment_transactions) | 投資帳戶的買賣、配息或其他證券交易明細。 | 23 | 0 | 3 |
 | [`invoice_line_items`](#invoice_line_items) | 電子發票底下的商品或服務明細。 | 13 | 1 | 2 |
+| [`invoice_matching_rules`](#invoice_matching_rules) | 使用者在手動配對時建立的部分金額發票配對規則。 | 3 | 0 | 0 |
 | [`invoice_transaction_preferences`](#invoice_transaction_preferences) | 使用者對電子發票與銀行交易是否關聯的決策。 | 5 | 2 | 2 |
 | [`invoices`](#invoices) | 電子發票的抬頭與總額主檔。 | 11 | 0 | 2 |
 | [`manual_assets`](#manual_assets) | 使用者手動登錄、無法由銀行或投資連接器同步的資產。 | 6 | 0 | 0 |
@@ -131,6 +132,7 @@ CREATE TABLE ai_classification_settings (
 | 5 | `model` | 執行判斷的 Workers AI 模型。 | TEXT | NO | — | — | — |
 | 6 | `created_at` | 首次判斷的時間。 | TEXT | NO | — | — | — |
 | 7 | `updated_at` | 最近一次判斷的時間。 | TEXT | NO | — | — | — |
+| 8 | `excluded_from_calculation` | AI 高信心判斷存款負數交易為信用卡繳款時設為 1，於收支統計排除計算。 | INTEGER | NO | 0 | — | — |
 
 #### Foreign keys
 
@@ -155,7 +157,8 @@ CREATE TABLE ai_classifications (
   model TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
-)
+, excluded_from_calculation INTEGER NOT NULL DEFAULT 0
+  CHECK (excluded_from_calculation IN (0, 1)))
 ```
 
 ### `bank_account_payment_accounts`
@@ -223,6 +226,7 @@ CREATE TABLE bank_account_payment_accounts (
 | 21 | `autopay_bank_code` | 自動扣繳帳戶的金融機構代碼；銀行頁面未提供或無法辨識時為 NULL。 | TEXT | YES | — | — | — |
 | 22 | `autopay_account_last4` | 自動扣繳帳戶的帳號末四碼；不保存完整帳號。 | TEXT | YES | — | — | — |
 | 23 | `autopay_account_source_id` | 來源以完整帳號算出的自家存款帳戶 source_id，用於精準對應；只含雜湊，不含完整帳號。 | TEXT | YES | — | — | — |
+| 24 | `transactions_unavailable_reason` | 帳戶沒有交易明細的原因：no_permission（網路銀行會員權限無法查詢此帳戶明細，只同步餘額）；有明細時為 NULL。每次同步重新寫入，權限恢復後自動清除。 | TEXT | YES | — | — | — |
 
 #### Foreign keys
 
@@ -261,7 +265,11 @@ CHECK (
   loan_category IS NULL
   OR loan_category IN ('housing', 'personal', 'other')
 ), autopay_status TEXT
-  CHECK (autopay_status IS NULL OR autopay_status IN ('enabled', 'none')), autopay_bank_code TEXT, autopay_account_last4 TEXT, autopay_account_source_id TEXT,
+  CHECK (autopay_status IS NULL OR autopay_status IN ('enabled', 'none')), autopay_bank_code TEXT, autopay_account_last4 TEXT, autopay_account_source_id TEXT, transactions_unavailable_reason TEXT
+  CHECK (
+    transactions_unavailable_reason IS NULL
+    OR transactions_unavailable_reason IN ('no_permission')
+  ),
   UNIQUE (connector_id, source_id)
 )
 ```
@@ -1051,6 +1059,38 @@ CREATE TABLE "invoice_line_items" (
   updated_at TEXT NOT NULL,
   FOREIGN KEY (invoice_id) REFERENCES "invoices" (id) ON DELETE CASCADE,
   UNIQUE (connector_id, invoice_source_id, source_id)
+)
+```
+
+### `invoice_matching_rules`
+
+> 用途：使用者在手動配對時建立的部分金額發票配對規則。
+> 注意：同一賣方與刷卡摘要前綴的組合只儲存一次。
+
+#### Columns
+
+| 順序 | 欄位 | 意義 | SQLite type | 可為 NULL | 預設值 | PK 順序 | Generated |
+| ---: | --- | --- | --- | :---: | --- | ---: | --- |
+| 1 | `id` | 規則識別碼。 | TEXT | NO | — | 1 | — |
+| 2 | `seller_name` | 須完全相符的發票賣方名稱。 | TEXT | NO | — | — | — |
+| 3 | `summary_prefix` | 刷卡摘要的開頭文字。 | TEXT | NO | — | — | — |
+
+#### Foreign keys
+
+—
+
+#### Indexes
+
+—
+
+#### DDL
+
+```sql
+CREATE TABLE invoice_matching_rules (
+  id TEXT NOT NULL PRIMARY KEY,
+  seller_name TEXT NOT NULL,
+  summary_prefix TEXT NOT NULL,
+  UNIQUE (seller_name, summary_prefix)
 )
 ```
 
@@ -1941,6 +1981,13 @@ Migration 是 schema 演進的 source of truth；若要了解某欄位的變更�
 - [`0073_sinotrade_sync_job.sql`](../apps/worker/migrations/0073_sinotrade_sync_job.sql)
 - [`0074_investment_transaction_realized_pnl.sql`](../apps/worker/migrations/0074_investment_transaction_realized_pnl.sql)
 - [`0075_dedupe_superseded_tdcc_report_activity.sql`](../apps/worker/migrations/0075_dedupe_superseded_tdcc_report_activity.sql)
+- [`0076_securities_settlement_rule.sql`](../apps/worker/migrations/0076_securities_settlement_rule.sql)
+- [`0077_card_payment_exclusion.sql`](../apps/worker/migrations/0077_card_payment_exclusion.sql)
+- [`0078_card_payment_received_rule.sql`](../apps/worker/migrations/0078_card_payment_received_rule.sql)
+- [`0079_bank_account_transactions_unavailable.sql`](../apps/worker/migrations/0079_bank_account_transactions_unavailable.sql)
+- [`0080_investment_keyword_etf_boundary.sql`](../apps/worker/migrations/0080_investment_keyword_etf_boundary.sql)
+- [`0081_unify_unbilled_card_posted.sql`](../apps/worker/migrations/0081_unify_unbilled_card_posted.sql)
+- [`0082_invoice_matching_rules.sql`](../apps/worker/migrations/0082_invoice_matching_rules.sql)
 
 ## 程式碼導覽
 
